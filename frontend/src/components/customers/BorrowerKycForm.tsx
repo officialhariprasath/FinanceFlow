@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   Customer,
   CustomerCreate,
@@ -32,7 +32,10 @@ const HOUSE: { value: HouseOwnership; label: string }[] = [
   { value: "RENT", label: "Rent" },
 ];
 
-const STEP_LABELS = ["Identity", "Address & work", "Guarantor"];
+const STEP_LABELS = ["Identity", "Address & work", "Guarantor & references"];
+const TOTAL_STEPS = 3;
+/** Block Save briefly after landing on step 3 so a Continue tap cannot "fall through" onto Save. */
+const STEP3_SAVE_ARM_MS = 500;
 
 type FormState = {
   full_name: string;
@@ -197,12 +200,29 @@ export default function BorrowerKycForm({
     useState<OccupationOption[]>(DEFAULT_OCCUPATIONS);
   const [rulesReady, setRulesReady] = useState(false);
   const [rulesError, setRulesError] = useState("");
+  /** Only true after user has settled on step 3 — prevents ghost-tap auto-save. */
+  const [saveArmed, setSaveArmed] = useState(false);
+  const stepRef = useRef(step);
 
   useEffect(() => {
     setForm(initialData ? fromCustomer(initialData) : emptyForm());
     setStep(1);
     setErrors({});
+    setSaveArmed(false);
   }, [initialData]);
+
+  useEffect(() => {
+    stepRef.current = step;
+    if (step !== TOTAL_STEPS) {
+      setSaveArmed(false);
+      return;
+    }
+    // Always show step 3; arm Save only after a short delay so Continue's touch
+    // cannot activate the newly rendered Save button underneath.
+    setSaveArmed(false);
+    const timer = window.setTimeout(() => setSaveArmed(true), STEP3_SAVE_ARM_MS);
+    return () => window.clearTimeout(timer);
+  }, [step]);
 
   useEffect(() => {
     let cancelled = false;
@@ -361,12 +381,15 @@ export default function BorrowerKycForm({
 
   function goNext() {
     if (!rulesReady) return;
-    if (!validateStep(step)) return;
-    setStep((s) => Math.min(3, s + 1));
+    if (!validateStep(stepRef.current)) return;
+    // Never skip step 3. Enabled-but-optional guarantor/reference fields must
+    // still be shown so the agent chooses fill vs submit empty.
+    setStep((s) => Math.min(TOTAL_STEPS, s + 1));
   }
 
   function goBack() {
     setErrors({});
+    setSaveArmed(false);
     setStep((s) => Math.max(1, s - 1));
   }
 
@@ -377,6 +400,14 @@ export default function BorrowerKycForm({
       enabled("reference1") ||
       enabled("reference2")
     );
+  }
+
+  function saveBorrower() {
+    if (!rulesReady) return;
+    if (stepRef.current !== TOTAL_STEPS) return;
+    if (!saveArmed) return;
+    if (!validateStep(TOTAL_STEPS)) return;
+    onSubmit(buildPayload());
   }
 
   function buildPayload(): CustomerCreate {
@@ -438,18 +469,17 @@ export default function BorrowerKycForm({
     };
   }
 
-  function handleFinalSubmit(e: React.FormEvent) {
+  function handleFormSubmit(e: React.FormEvent) {
     e.preventDefault();
-    // Enter / mobile "Go" on steps 1–2 must NOT create the borrower.
-    // Previously this validated step 3 only — when guarantor/reference were
-    // optional, an early submit skipped those sheets and closed the dialog.
+    // Keyboard Enter / mobile "Go" must never create a borrower from steps 1–2.
+    // Creation is only via the explicit Save button (type=button) after step 3.
     if (!rulesReady) return;
-    if (step < 3) {
+    if (stepRef.current < TOTAL_STEPS) {
       goNext();
       return;
     }
-    if (!validateStep(3)) return;
-    onSubmit(buildPayload());
+    // On step 3, Enter only saves once Save is armed (not during ghost-tap window).
+    saveBorrower();
   }
 
   const fieldCls = (key: string) =>
@@ -467,14 +497,14 @@ export default function BorrowerKycForm({
             {initialData ? "Edit borrower" : "Add borrower"}
           </h2>
           <p className="text-sm text-slate-500">
-            Step {step} of 3 — {STEP_LABELS[step - 1]}
+            Step {step} of {TOTAL_STEPS} — {STEP_LABELS[step - 1]}
           </p>
         </div>
       )}
 
       {embedded && (
         <p className="text-sm font-medium text-slate-700 dark:text-slate-200">
-          Borrower KYC — Step {step} of 3 ({STEP_LABELS[step - 1]})
+          Borrower KYC — Step {step} of {TOTAL_STEPS} ({STEP_LABELS[step - 1]})
         </p>
       )}
 
@@ -504,7 +534,7 @@ export default function BorrowerKycForm({
         })}
       </div>
 
-      <form onSubmit={handleFinalSubmit} className="flex min-h-0 flex-1 flex-col" noValidate>
+      <form onSubmit={handleFormSubmit} className="flex min-h-0 flex-1 flex-col" noValidate>
         <div
           className={`flex-1 space-y-5 py-5 ${
             embedded ? "overflow-y-auto" : "px-5 sm:px-8 md:space-y-6"
@@ -797,14 +827,14 @@ export default function BorrowerKycForm({
                   form. Review the previous steps, then save the borrower.
                 </p>
               ) : (
-                <p className="text-sm text-slate-500 dark:text-slate-400">
-                  Guarantor and references
+                <p className="rounded-lg border border-blue-100 bg-blue-50/70 px-3 py-3 text-sm text-slate-700 dark:border-slate-600 dark:bg-slate-800/50 dark:text-slate-200">
+                  Guarantor &amp; references
                   {!required("guarantor_name") &&
                   !required("guarantor_phone") &&
-                  !required("reference1")
-                    ? " (optional — you can leave blank and save)"
-                    : ""}
-                  .
+                  !required("reference1") &&
+                  !required("reference2")
+                    ? " are optional. Fill them in, or leave blank and tap Save — your choice."
+                    : ". Complete the required fields, then save."}
                 </p>
               )}
               <div className="grid gap-4 sm:grid-cols-2">
@@ -907,10 +937,14 @@ export default function BorrowerKycForm({
           >
             {step === 1 ? "Cancel" : "Back"}
           </button>
-          {step < 3 ? (
+          {step < TOTAL_STEPS ? (
             <button
               type="button"
-              onClick={goNext}
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                goNext();
+              }}
               className="btn-primary min-h-11 flex-1"
               disabled={!rulesReady}
             >
@@ -918,13 +952,20 @@ export default function BorrowerKycForm({
             </button>
           ) : (
             <button
-              type="submit"
+              type="button"
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                saveBorrower();
+              }}
               className="btn-primary min-h-11 flex-1"
-              disabled={loading || !rulesReady}
+              disabled={loading || !rulesReady || !saveArmed}
             >
               {loading
                 ? "Saving…"
-                : submitLabel || (initialData ? "Save changes" : "Save borrower")}
+                : !saveArmed
+                  ? "Ready…"
+                  : submitLabel || (initialData ? "Save changes" : "Save borrower")}
             </button>
           )}
         </div>
