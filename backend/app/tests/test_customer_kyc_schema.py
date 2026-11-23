@@ -108,3 +108,29 @@ def test_full_kyc_with_split_address_and_other_occupation():
     assert c.occupation_detail == "Auto rickshaw"
     assert c.addr_line2 == "Block B"
     assert missing_required_kyc(c, normalize_kyc_field_rules(None)) == []
+
+
+def test_optional_guarantor_and_references_when_rules_say_so():
+    """Owner can mark guarantor/reference not required; create must still pass."""
+    rules = normalize_kyc_field_rules(
+        {
+            "guarantor_name": {"enabled": True, "required": False},
+            "guarantor_phone": {"enabled": True, "required": False},
+            "reference1": {"enabled": True, "required": False},
+            "reference2": {"enabled": True, "required": False},
+        }
+    )
+    c = _full_kyc(
+        guarantor_name=None,
+        guarantor_phone=None,
+        reference1_name=None,
+        reference1_phone=None,
+        reference2_name=None,
+        reference2_phone=None,
+    )
+    missing = missing_required_kyc(c, rules)
+    assert "guarantor_name" not in missing
+    assert "guarantor_phone" not in missing
+    assert "reference1" not in missing
+    assert "reference2" not in missing
+    assert missing == []

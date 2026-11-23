@@ -146,6 +146,11 @@ def missing_required_kyc(data: Any, rules: dict[str, dict[str, bool]]) -> list[s
         bool((getattr(data, "reference1_name", None) or "").strip())
         and bool(getattr(data, "reference1_phone", None)),
     )
+    need(
+        "reference2",
+        bool((getattr(data, "reference2_name", None) or "").strip())
+        and bool(getattr(data, "reference2_phone", None)),
+    )
     return missing
 
 

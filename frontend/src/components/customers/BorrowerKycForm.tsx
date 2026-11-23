@@ -195,6 +195,8 @@ export default function BorrowerKycForm({
   const [rules, setRules] = useState<Record<string, KycFieldRule>>(mergeKycRules());
   const [occupations, setOccupations] =
     useState<OccupationOption[]>(DEFAULT_OCCUPATIONS);
+  const [rulesReady, setRulesReady] = useState(false);
+  const [rulesError, setRulesError] = useState("");
 
   useEffect(() => {
     setForm(initialData ? fromCustomer(initialData) : emptyForm());
@@ -203,12 +205,29 @@ export default function BorrowerKycForm({
   }, [initialData]);
 
   useEffect(() => {
+    let cancelled = false;
+    setRulesReady(false);
+    setRulesError("");
     getSettings()
       .then((s) => {
+        if (cancelled) return;
         setRules(mergeKycRules(s.kyc_field_rules));
         if (s.occupation_options?.length) setOccupations(s.occupation_options);
+        setRulesReady(true);
       })
-      .catch(() => {});
+      .catch(() => {
+        if (cancelled) return;
+        // Keep defaults only as last resort; warn so agents aren't silently
+        // stuck with all-required rules when settings fail to load.
+        setRules(mergeKycRules());
+        setRulesError(
+          "Could not load borrower-form settings. Using defaults until you retry."
+        );
+        setRulesReady(true);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const age = useMemo(() => ageFromDob(form.date_of_birth), [form.date_of_birth]);
@@ -324,7 +343,15 @@ export default function BorrowerKycForm({
           next.reference1_phone = "Valid reference 1 phone required.";
         }
       }
-      if (form.reference2_phone && !/^\d{10}$/.test(form.reference2_phone.trim())) {
+      if (required("reference2")) {
+        if (!form.reference2_name.trim()) next.reference2_name = "Reference 2 name required.";
+        if (!/^\d{10}$/.test(form.reference2_phone.trim())) {
+          next.reference2_phone = "Valid reference 2 phone required.";
+        }
+      } else if (
+        form.reference2_phone &&
+        !/^\d{10}$/.test(form.reference2_phone.trim())
+      ) {
         next.reference2_phone = "Reference 2 phone must be 10 digits.";
       }
     }
@@ -333,6 +360,7 @@ export default function BorrowerKycForm({
   }
 
   function goNext() {
+    if (!rulesReady) return;
     if (!validateStep(step)) return;
     setStep((s) => Math.min(3, s + 1));
   }
@@ -340,6 +368,15 @@ export default function BorrowerKycForm({
   function goBack() {
     setErrors({});
     setStep((s) => Math.max(1, s - 1));
+  }
+
+  function step3HasAnyField(): boolean {
+    return (
+      enabled("guarantor_name") ||
+      enabled("guarantor_phone") ||
+      enabled("reference1") ||
+      enabled("reference2")
+    );
   }
 
   function buildPayload(): CustomerCreate {
@@ -403,6 +440,14 @@ export default function BorrowerKycForm({
 
   function handleFinalSubmit(e: React.FormEvent) {
     e.preventDefault();
+    // Enter / mobile "Go" on steps 1–2 must NOT create the borrower.
+    // Previously this validated step 3 only — when guarantor/reference were
+    // optional, an early submit skipped those sheets and closed the dialog.
+    if (!rulesReady) return;
+    if (step < 3) {
+      goNext();
+      return;
+    }
     if (!validateStep(3)) return;
     onSubmit(buildPayload());
   }
@@ -465,6 +510,16 @@ export default function BorrowerKycForm({
             embedded ? "overflow-y-auto" : "px-5 sm:px-8 md:space-y-6"
           }`}
         >
+          {rulesError && (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+              {rulesError}
+            </div>
+          )}
+          {!rulesReady && (
+            <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-600 dark:border-slate-600 dark:bg-slate-800/50 dark:text-slate-300">
+              Loading borrower-form settings…
+            </div>
+          )}
           {Object.keys(errors).length > 0 && (
             <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
               Please fix the highlighted fields to continue.
@@ -736,6 +791,22 @@ export default function BorrowerKycForm({
 
           {step === 3 && (
             <>
+              {!step3HasAnyField() ? (
+                <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-3 text-sm text-slate-600 dark:border-slate-600 dark:bg-slate-800/50 dark:text-slate-300">
+                  Guarantor and reference fields are turned off in Settings → Borrower
+                  form. Review the previous steps, then save the borrower.
+                </p>
+              ) : (
+                <p className="text-sm text-slate-500 dark:text-slate-400">
+                  Guarantor and references
+                  {!required("guarantor_name") &&
+                  !required("guarantor_phone") &&
+                  !required("reference1")
+                    ? " (optional — you can leave blank and save)"
+                    : ""}
+                  .
+                </p>
+              )}
               <div className="grid gap-4 sm:grid-cols-2">
                 {enabled("guarantor_name") && (
                   <Field
@@ -794,7 +865,11 @@ export default function BorrowerKycForm({
               )}
               {enabled("reference2") && (
                 <div className="grid gap-4 sm:grid-cols-2">
-                  <Field label="Reference 2 name (optional)">
+                  <Field
+                    label={`Reference 2 name${required("reference2") ? "" : " (optional)"}`}
+                    required={required("reference2")}
+                    error={errors.reference2_name}
+                  >
                     <input
                       className={fieldCls("reference2_name")}
                       value={form.reference2_name}
@@ -802,7 +877,8 @@ export default function BorrowerKycForm({
                     />
                   </Field>
                   <Field
-                    label="Reference 2 phone (optional)"
+                    label={`Reference 2 phone${required("reference2") ? "" : " (optional)"}`}
+                    required={required("reference2")}
                     error={errors.reference2_phone}
                   >
                     <input
@@ -836,6 +912,7 @@ export default function BorrowerKycForm({
               type="button"
               onClick={goNext}
               className="btn-primary min-h-11 flex-1"
+              disabled={!rulesReady}
             >
               Continue
             </button>
@@ -843,7 +920,7 @@ export default function BorrowerKycForm({
             <button
               type="submit"
               className="btn-primary min-h-11 flex-1"
-              disabled={loading}
+              disabled={loading || !rulesReady}
             >
               {loading
                 ? "Saving…"
