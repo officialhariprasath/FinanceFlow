@@ -9,10 +9,10 @@ router = APIRouter(tags=["App Update"])
 # Bump these when you publish a new APK, then redeploy the API.
 # Prefer a direct HTTPS APK URL (Vercel /releases or GitHub Release asset).
 APP_UPDATE = {
-    "versionCode": 20,
-    "versionName": "1.2.17",
-    "apkUrl": "https://github.com/officialhariprasath/FinanceFlow/releases/download/v1.2.17/FinanceFlow-v1.2.17.apk",
-    "notes": "Customer UX overhaul: ledger tabs, credit score gauge + factors, borrower form settings, split address, desktop add/edit pages, New Borrower flow, payment history dropdown.",
+    "versionCode": 21,
+    "versionName": "1.2.18",
+    "apkUrl": "https://github.com/officialhariprasath/FinanceFlow/releases/download/v1.2.18/FinanceFlow-v1.2.18.apk",
+    "notes": "Borrower form: agents respect Settings required flags; guarantor/reference step always shown when Collect is enabled; Continue no longer skips step 3 on mobile.",
     "force": False,
 }
 
