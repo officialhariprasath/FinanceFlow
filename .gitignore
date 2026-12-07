@@ -47,5 +47,7 @@ frontend/android/app/build/
 
 # Database migration exports (may contain production data)
 exports/
+backups/
+.tmp_token.txt
 
 .vercel

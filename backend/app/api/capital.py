@@ -13,7 +13,13 @@ from backend.app.schemas.capital import (
 )
 from backend.app.services.capital_repair_service import (
     apply_settlement_recycle_repair,
+    apply_standard_payment_ledger_repair,
     preview_settlement_recycle_repair,
+    preview_standard_payment_ledger_repair,
+)
+from backend.app.services.settlement_allocation_service import (
+    backfill_settlement_allocations,
+    preview_settlement_allocation_backfill,
 )
 from backend.app.services.capital_service import (
     add_capital,
@@ -88,3 +94,35 @@ def apply_recycle_repair(
     owner: FinanceOwner = Depends(get_current_finance_owner),
 ):
     return apply_settlement_recycle_repair(db, owner.id, owner.id)
+
+
+@router.get("/repair/standard-payment-ledger")
+def preview_standard_ledger_repair(
+    db: Session = Depends(get_db),
+    owner: FinanceOwner = Depends(get_current_finance_owner),
+):
+    return preview_standard_payment_ledger_repair(db, owner.id)
+
+
+@router.post("/repair/standard-payment-ledger")
+def apply_standard_ledger_repair(
+    db: Session = Depends(get_db),
+    owner: FinanceOwner = Depends(get_current_finance_owner),
+):
+    return apply_standard_payment_ledger_repair(db, owner.id, owner.id)
+
+
+@router.get("/repair/settlement-allocations")
+def preview_settlement_allocations_repair(
+    db: Session = Depends(get_db),
+    owner: FinanceOwner = Depends(get_current_finance_owner),
+):
+    return preview_settlement_allocation_backfill(db, owner.id)
+
+
+@router.post("/repair/settlement-allocations")
+def apply_settlement_allocations_repair(
+    db: Session = Depends(get_db),
+    owner: FinanceOwner = Depends(get_current_finance_owner),
+):
+    return backfill_settlement_allocations(db, owner.id, commit=True)

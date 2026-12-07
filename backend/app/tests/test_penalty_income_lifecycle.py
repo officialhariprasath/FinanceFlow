@@ -3,56 +3,27 @@
 from decimal import Decimal
 from types import SimpleNamespace
 
-from backend.app.services.capital_location_service import (
-    split_settlement_amount,
-    unsettled_collection_split,
-)
+from backend.app.services.capital_location_service import unsettled_collection_split
 from backend.app.services.payment_allocation_service import allocate_payment_amount
+from backend.app.services.settlement_allocation_service import (
+    allocate_against_open_rows,
+    split_settlement_amount,
+)
 
 ZERO = Decimal("0.00")
 
 
-class _Query:
-    def __init__(self, rows):
-        self._rows = rows
-
-    def filter(self, *args, **kwargs):
-        return self
-
-    def order_by(self, *args, **kwargs):
-        return self
-
-    def all(self):
-        return self._rows
-
-    def first(self):
-        return self._rows[0] if self._rows else None
-
-
-class _DB:
-    def __init__(self, payments, settlements):
-        self.payments = payments
-        self.settlements = settlements
-
-    def query(self, model):
-        name = getattr(model, "__name__", str(model))
-        if "Payment" in name:
-            return _Query(self.payments)
-        if "AgentSettlement" in name:
-            return _Query(self.settlements)
-        return _Query([])
-
-
-def _pay(amount, principal, profit, penalty, pid=1):
-    return SimpleNamespace(
-        amount_paid=amount,
-        principal_paid=principal,
-        interest_paid=profit,
-        allocation=SimpleNamespace(late_fee_amount=penalty),
-        payment_date="2026-10-01",
-        id=pid,
-        collected_by_agent_id=3,
-    )
+def _open(pid, amount, principal, profit, penalty=ZERO, agent_id=3):
+    return {
+        "payment": SimpleNamespace(id=pid),
+        "payment_id": pid,
+        "agent_id": agent_id,
+        "open_amount": amount,
+        "open_principal": principal,
+        "open_profit": profit,
+        "open_penalty": penalty,
+        "sort_key": (None, pid, pid),
+    }
 
 
 def test_allocate_profit_principal_then_penalty():
@@ -92,17 +63,30 @@ def test_allocate_covers_penalty_after_installment():
 
 
 def test_unsettled_split_keeps_penalty_separate(monkeypatch):
-    payments = [
-        _pay(Decimal("170.00"), Decimal("100.00"), Decimal("20.00"), Decimal("50.00"), 1)
+    opens = [
+        _open(
+            1,
+            Decimal("170.00"),
+            Decimal("100.00"),
+            Decimal("20.00"),
+            Decimal("50.00"),
+        )
     ]
-    db = _DB(payments, [])
+    monkeypatch.setattr(
+        "backend.app.services.capital_location_service.get_open_collection_rows",
+        lambda *_a, **_k: opens,
+    )
+    monkeypatch.setattr(
+        "backend.app.services.capital_location_service.sum_allocated_components",
+        lambda *_a, **_k: (ZERO, ZERO, ZERO),
+    )
     monkeypatch.setattr(
         "backend.app.services.capital_location_service.list_all_agent_wallets",
         lambda *_a, **_k: [
             {"unsettled_balance": Decimal("170.00"), "total_balance": Decimal("170.00")}
         ],
     )
-    split = unsettled_collection_split(db, finance_owner_id=2)
+    split = unsettled_collection_split(SimpleNamespace(), finance_owner_id=2)
     assert split["unsettled_total"] == Decimal("170.00")
     assert split["capital_with_agents"] == Decimal("100.00")
     assert split["profit_with_agents"] == Decimal("20.00")
@@ -116,38 +100,49 @@ def test_unsettled_split_keeps_penalty_separate(monkeypatch):
 
 
 def test_unsettled_split_derives_penalty_without_allocation(monkeypatch):
-    payments = [
-        SimpleNamespace(
-            amount_paid=Decimal("170.00"),
-            principal_paid=Decimal("100.00"),
-            interest_paid=Decimal("20.00"),
-            allocation=None,
-            payment_date="2026-10-01",
-            id=1,
-            collected_by_agent_id=3,
+    # Open rows already carry derived penalty components.
+    opens = [
+        _open(
+            1,
+            Decimal("170.00"),
+            Decimal("100.00"),
+            Decimal("20.00"),
+            Decimal("50.00"),
         )
     ]
-    db = _DB(payments, [])
+    monkeypatch.setattr(
+        "backend.app.services.capital_location_service.get_open_collection_rows",
+        lambda *_a, **_k: opens,
+    )
+    monkeypatch.setattr(
+        "backend.app.services.capital_location_service.sum_allocated_components",
+        lambda *_a, **_k: (ZERO, ZERO, ZERO),
+    )
     monkeypatch.setattr(
         "backend.app.services.capital_location_service.list_all_agent_wallets",
         lambda *_a, **_k: [
             {"unsettled_balance": Decimal("170.00"), "total_balance": Decimal("170.00")}
         ],
     )
-    split = unsettled_collection_split(db, finance_owner_id=2)
+    split = unsettled_collection_split(SimpleNamespace(), finance_owner_id=2)
     assert split["penalty_with_agents"] == Decimal("50.00")
 
 
 def test_settlement_split_three_way_full_payment(monkeypatch):
-    payments = [
-        _pay(Decimal("170.00"), Decimal("100.00"), Decimal("20.00"), Decimal("50.00"), 1)
+    opens = [
+        _open(
+            1,
+            Decimal("170.00"),
+            Decimal("100.00"),
+            Decimal("20.00"),
+            Decimal("50.00"),
+        )
     ]
-    db = _DB(payments, [])
     monkeypatch.setattr(
-        "backend.app.services.capital_location_service._completed_settlement_total",
-        lambda *_a, **_k: ZERO,
+        "backend.app.services.settlement_allocation_service.get_open_collection_rows",
+        lambda *_a, **_k: opens,
     )
-    split = split_settlement_amount(db, 2, Decimal("170.00"))
+    split = split_settlement_amount(SimpleNamespace(), 2, Decimal("170.00"))
     assert split["principal_amount"] == Decimal("100.00")
     assert split["profit_amount"] == Decimal("20.00")
     assert split["penalty_amount"] == Decimal("50.00")
@@ -158,52 +153,76 @@ def test_settlement_split_three_way_full_payment(monkeypatch):
 
 
 def test_settlement_split_partial_takes_proportional_penalty(monkeypatch):
-    """Settle half of a 170 payment → half of each component (approx)."""
-    payments = [
-        _pay(Decimal("170.00"), Decimal("100.00"), Decimal("20.00"), Decimal("50.00"), 1)
+    opens = [
+        _open(
+            1,
+            Decimal("170.00"),
+            Decimal("100.00"),
+            Decimal("20.00"),
+            Decimal("50.00"),
+        )
     ]
-    db = _DB(payments, [])
     monkeypatch.setattr(
-        "backend.app.services.capital_location_service._completed_settlement_total",
-        lambda *_a, **_k: ZERO,
+        "backend.app.services.settlement_allocation_service.get_open_collection_rows",
+        lambda *_a, **_k: opens,
     )
-    split = split_settlement_amount(db, 2, Decimal("85.00"))
+    split = split_settlement_amount(SimpleNamespace(), 2, Decimal("85.00"))
     assert split["principal_amount"] == Decimal("50.00")
     assert split["profit_amount"] == Decimal("10.00")
     assert split["penalty_amount"] == Decimal("25.00")
 
 
-def test_settlement_fifo_skips_already_settled_then_takes_penalty(monkeypatch):
-    payments = [
-        _pay(Decimal("120.00"), Decimal("100.00"), Decimal("20.00"), ZERO, 1),
-        _pay(
-            Decimal("170.00"), Decimal("100.00"), Decimal("20.00"), Decimal("50.00"), 2
-        ),
+def test_settlement_skips_already_closed_opens(monkeypatch):
+    # Only payment 2 still open after prior allocation of payment 1.
+    opens = [
+        _open(
+            2,
+            Decimal("170.00"),
+            Decimal("100.00"),
+            Decimal("20.00"),
+            Decimal("50.00"),
+        )
     ]
-    db = _DB(payments, [])
     monkeypatch.setattr(
-        "backend.app.services.capital_location_service._completed_settlement_total",
-        lambda *_a, **_k: Decimal("120.00"),
+        "backend.app.services.settlement_allocation_service.get_open_collection_rows",
+        lambda *_a, **_k: opens,
     )
-    split = split_settlement_amount(db, 2, Decimal("170.00"))
+    split = split_settlement_amount(SimpleNamespace(), 2, Decimal("170.00"))
     assert split["principal_amount"] == Decimal("100.00")
     assert split["profit_amount"] == Decimal("20.00")
     assert split["penalty_amount"] == Decimal("50.00")
+    assert split["allocations"][0]["payment_id"] == 2
 
 
 def test_unsettled_after_partial_settlement_keeps_remaining_penalty(monkeypatch):
-    payments = [
-        _pay(Decimal("170.00"), Decimal("100.00"), Decimal("20.00"), Decimal("50.00"), 1)
+    opens = [
+        _open(
+            1,
+            Decimal("85.00"),
+            Decimal("50.00"),
+            Decimal("10.00"),
+            Decimal("25.00"),
+        )
     ]
-    settlements = [SimpleNamespace(total_amount=Decimal("85.00"), status="COMPLETED")]
-    db = _DB(payments, settlements)
+    monkeypatch.setattr(
+        "backend.app.services.capital_location_service.get_open_collection_rows",
+        lambda *_a, **_k: opens,
+    )
+    monkeypatch.setattr(
+        "backend.app.services.capital_location_service.sum_allocated_components",
+        lambda *_a, **_k: (
+            Decimal("50.00"),
+            Decimal("10.00"),
+            Decimal("25.00"),
+        ),
+    )
     monkeypatch.setattr(
         "backend.app.services.capital_location_service.list_all_agent_wallets",
         lambda *_a, **_k: [
             {"unsettled_balance": Decimal("85.00"), "total_balance": Decimal("85.00")}
         ],
     )
-    split = unsettled_collection_split(db, finance_owner_id=2)
+    split = unsettled_collection_split(SimpleNamespace(), finance_owner_id=2)
     assert split["unsettled_total"] == Decimal("85.00")
     assert split["capital_with_agents"] == Decimal("50.00")
     assert split["profit_with_agents"] == Decimal("10.00")
@@ -211,20 +230,56 @@ def test_unsettled_after_partial_settlement_keeps_remaining_penalty(monkeypatch)
 
 
 def test_zero_penalty_payments_unchanged(monkeypatch):
-    payments = [
-        _pay(Decimal("120.00"), Decimal("100.00"), Decimal("20.00"), ZERO, 1)
-    ]
-    db = _DB(payments, [])
+    opens = [_open(1, Decimal("120.00"), Decimal("100.00"), Decimal("20.00"), ZERO)]
+    monkeypatch.setattr(
+        "backend.app.services.capital_location_service.get_open_collection_rows",
+        lambda *_a, **_k: opens,
+    )
+    monkeypatch.setattr(
+        "backend.app.services.capital_location_service.sum_allocated_components",
+        lambda *_a, **_k: (ZERO, ZERO, ZERO),
+    )
     monkeypatch.setattr(
         "backend.app.services.capital_location_service.list_all_agent_wallets",
         lambda *_a, **_k: [
             {"unsettled_balance": Decimal("120.00"), "total_balance": Decimal("120.00")}
         ],
     )
-    split = unsettled_collection_split(db, finance_owner_id=2)
+    split = unsettled_collection_split(SimpleNamespace(), finance_owner_id=2)
     assert split["penalty_with_agents"] == ZERO
-    settle = split_settlement_amount(db, 2, Decimal("120.00"))
-    # completed settlement total is 0 by default from empty settlements list
+
+    monkeypatch.setattr(
+        "backend.app.services.settlement_allocation_service.get_open_collection_rows",
+        lambda *_a, **_k: opens,
+    )
+    settle = split_settlement_amount(SimpleNamespace(), 2, Decimal("120.00"))
     assert settle["penalty_amount"] == ZERO
     assert settle["principal_amount"] == Decimal("100.00")
     assert settle["profit_amount"] == Decimal("20.00")
+
+
+def test_partial_then_remainder_allocation():
+    opens = [
+        _open(
+            1,
+            Decimal("170.00"),
+            Decimal("100.00"),
+            Decimal("20.00"),
+            Decimal("50.00"),
+        )
+    ]
+    first = allocate_against_open_rows(opens, Decimal("85.00"))
+    assert first["principal_amount"] == Decimal("50.00")
+    # Simulate remaining open after first persist
+    remaining = [
+        _open(
+            1,
+            Decimal("85.00"),
+            Decimal("50.00"),
+            Decimal("10.00"),
+            Decimal("25.00"),
+        )
+    ]
+    second = allocate_against_open_rows(remaining, Decimal("85.00"))
+    assert second["principal_amount"] == Decimal("50.00")
+    assert second["penalty_amount"] == Decimal("25.00")

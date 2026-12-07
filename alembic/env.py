@@ -23,6 +23,7 @@ from backend.app.models.agent import Agent
 from backend.app.models.agent_wallet import AgentWallet
 from backend.app.models.agent_ledger_entry import AgentLedgerEntry
 from backend.app.models.agent_settlement import AgentSettlement
+from backend.app.models.settlement_payment_allocation import SettlementPaymentAllocation
 from backend.app.models.agent_customer_assignment import AgentCustomerAssignment
 from backend.app.models.financeflow_extended import Expense, AuditLog, Notification, LoanWriteOff
 from backend.app.models.owner_cash_account import OwnerCashAccount, OwnerCashTransaction

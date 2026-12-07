@@ -252,7 +252,10 @@ def preview_settlement_approval(
     from backend.app.services.capital_location_service import split_settlement_amount
 
     split = split_settlement_amount(
-        db, finance_owner_id, Decimal(settlement.total_amount)
+        db,
+        finance_owner_id,
+        Decimal(settlement.total_amount),
+        agent_id=int(settlement.agent_id),
     )
     return {
         "settlement_id": settlement.id,
@@ -307,13 +310,12 @@ def approve_settlement(
     if settlement.other_amount > balances["other_balance"]:
         raise HTTPException(status_code=400, detail="Insufficient agent other balance.")
 
-    from backend.app.services.capital_location_service import split_settlement_amount
-
-    split = split_settlement_amount(
-        db, finance_owner_id, Decimal(settlement.total_amount)
+    from backend.app.services.settlement_allocation_service import (
+        allocate_and_persist_settlement,
     )
-    # Capture split BEFORE wallet debit / settlement completion so FIFO still
-    # treats this amount as unsettled while we attribute principal/profit/penalty.
+
+    # Persist payment links before wallet debit / COMPLETED so open remainder drops.
+    split = allocate_and_persist_settlement(db, finance_owner_id, settlement)
     principal_in = split["principal_amount"]
     profit_in = split["profit_amount"]
     penalty_in = split["penalty_amount"]
@@ -376,11 +378,12 @@ def approve_settlement(
 
     moved_to_capital = ZERO
     profit_reinvested = ZERO
+    auto_reinvest = bool(reinvest_profit)
     # Optional quick allocate on approve:
     # reinvest_profit=True → move principal + profit into Available Capital now
     # (profit path: Owner Account profit debit is not used; we move principal
     # and call profit reinvest for the profit portion).
-    if reinvest_profit:
+    if auto_reinvest:
         if principal_in > ZERO:
             # move_to_available_capital commits — avoid that; inline reservation release
             from backend.app.services.owner_cash_service import (
@@ -411,7 +414,9 @@ def approve_settlement(
             )
             moved_to_capital = principal_in
         if profit_in > ZERO:
-            from backend.app.services.profit_operations_service import reinvest_profit
+            from backend.app.services.profit_operations_service import (
+                reinvest_profit as reinvest_profit_to_capital,
+            )
             from backend.app.services.profit_service import get_available_profit
             from backend.app.services.owner_cash_service import (
                 get_or_create_owner_cash_account,
@@ -442,7 +447,7 @@ def approve_settlement(
                     reference_type="AGENT_SETTLEMENT",
                     reference_id=settlement.id,
                 )
-                reinvest_profit(
+                reinvest_profit_to_capital(
                     db,
                     finance_owner_id,
                     to_reinvest,
@@ -462,7 +467,7 @@ def approve_settlement(
     from backend.app.services.audit_service import log_audit
     from backend.app.services.notification_service import create_notification
 
-    if reinvest_profit:
+    if auto_reinvest:
         allocate_note = (
             f" Auto-allocated to Available Capital "
             f"(principal ₹{moved_to_capital}, profit reinvested ₹{profit_reinvested})."
@@ -507,7 +512,7 @@ def approve_settlement(
             "profit_amount": profit_in,
             "penalty_amount": penalty_in,
             "profit_reinvested": profit_reinvested,
-            "reinvest_profit": reinvest_profit,
+            "reinvest_profit": auto_reinvest,
             "landed_in_owner_account": True,
         }
     )

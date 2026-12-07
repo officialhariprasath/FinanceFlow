@@ -2,11 +2,11 @@
 
 Ledger `available_capital` still includes principal recovered at collection time.
 `capital_with_agents` is the principal portion still sitting in agent wallets
-(FIFO against completed settlements). Available to lend is ledger capital minus
-that in-transit principal.
+(open / unallocated collections). Available to lend is ledger capital minus
+that in-transit principal and Owner Account principal reserved.
 
-Penalty collected with installments is tracked separately from profit so
-settlement into Owner Account does not mislabel late fees as installment profit.
+Open collections are tracked via permanent settlement_payment_allocations
+(wallet-collection order on approve), not global payment_date FIFO rebuild.
 """
 
 from __future__ import annotations
@@ -15,9 +15,6 @@ from decimal import Decimal
 
 from sqlalchemy.orm import Session
 
-from backend.app.models.agent_settlement import AgentSettlement
-from backend.app.models.enums import SettlementStatus
-from backend.app.models.payment import Payment
 from backend.app.services.agent_wallet_service import list_all_agent_wallets
 from backend.app.services.capital_service import (
     ZERO,
@@ -27,126 +24,85 @@ from backend.app.services.capital_service import (
     get_or_create_capital_account,
     get_total_capital_added,
 )
-
-COMPLETED = {
-    SettlementStatus.COMPLETED.value,
-    SettlementStatus.APPROVED.value,
-}
-
-
-def _payment_components(payment: Payment) -> tuple[Decimal, Decimal, Decimal, Decimal]:
-    """Return (amount, principal, profit, penalty) for an agent collection."""
-    amount = Decimal(payment.amount_paid or ZERO).quantize(TWOPLACES)
-    principal = Decimal(payment.principal_paid or ZERO).quantize(TWOPLACES)
-    profit = Decimal(payment.interest_paid or ZERO).quantize(TWOPLACES)
-    allocation = getattr(payment, "allocation", None)
-    if allocation is not None and getattr(allocation, "late_fee_amount", None) is not None:
-        penalty = Decimal(allocation.late_fee_amount or ZERO).quantize(TWOPLACES)
-    else:
-        penalty = max(amount - principal - profit, ZERO).quantize(TWOPLACES)
-    # Keep components consistent with cash received.
-    components = (principal + profit + penalty).quantize(TWOPLACES)
-    if amount > ZERO and components != amount:
-        # Prefer explicit principal/profit; residual is penalty.
-        penalty = max(amount - principal - profit, ZERO).quantize(TWOPLACES)
-    return amount, principal, profit, penalty
+from backend.app.services.settlement_allocation_service import (
+    get_open_collection_rows,
+    payment_components as _payment_components,
+)
 
 
-def _agent_payments_oldest_first(db: Session, finance_owner_id: int) -> list[Payment]:
+def sum_allocated_components(
+    db: Session,
+    finance_owner_id: int,
+) -> tuple[Decimal, Decimal, Decimal]:
+    from sqlalchemy import func
+
+    from backend.app.models.settlement_payment_allocation import (
+        SettlementPaymentAllocation,
+    )
+
+    settled_rows = (
+        db.query(
+            func.coalesce(func.sum(SettlementPaymentAllocation.principal_amount), 0),
+            func.coalesce(func.sum(SettlementPaymentAllocation.profit_amount), 0),
+            func.coalesce(func.sum(SettlementPaymentAllocation.penalty_amount), 0),
+        )
+        .filter(SettlementPaymentAllocation.finance_owner_id == finance_owner_id)
+        .one()
+    )
     return (
-        db.query(Payment)
-        .filter(
-            Payment.finance_owner_id == finance_owner_id,
-            Payment.collected_by_agent_id.isnot(None),
-        )
-        .order_by(Payment.payment_date.asc(), Payment.id.asc())
-        .all()
+        Decimal(str(settled_rows[0] or 0)).quantize(TWOPLACES),
+        Decimal(str(settled_rows[1] or 0)).quantize(TWOPLACES),
+        Decimal(str(settled_rows[2] or 0)).quantize(TWOPLACES),
     )
-
-
-def _completed_settlement_total(db: Session, finance_owner_id: int) -> Decimal:
-    rows = (
-        db.query(AgentSettlement)
-        .filter(
-            AgentSettlement.finance_owner_id == finance_owner_id,
-            AgentSettlement.status.in_(list(COMPLETED)),
-        )
-        .all()
-    )
-    total = ZERO
-    for row in rows:
-        total += Decimal(row.total_amount or ZERO)
-    return total.quantize(TWOPLACES)
 
 
 def unsettled_collection_split(
     db: Session,
     finance_owner_id: int,
 ) -> dict:
-    """FIFO: oldest agent collections are covered by completed settlements first."""
-    payments = _agent_payments_oldest_first(db, finance_owner_id)
-    remaining_settled = _completed_settlement_total(db, finance_owner_id)
+    """Open agent collections = payment amount minus persisted settlement allocations."""
+    opens = get_open_collection_rows(db, finance_owner_id)
 
     unsettled_principal = ZERO
     unsettled_profit = ZERO
     unsettled_penalty = ZERO
     unsettled_total = ZERO
-    settled_principal = ZERO
-    settled_profit = ZERO
-    settled_penalty = ZERO
+    for row in opens:
+        unsettled_principal += Decimal(row["open_principal"])
+        unsettled_profit += Decimal(row["open_profit"])
+        unsettled_penalty += Decimal(row["open_penalty"])
+        unsettled_total += Decimal(row["open_amount"])
 
-    for payment in payments:
-        amount, principal, profit, penalty = _payment_components(payment)
-        if amount <= ZERO:
-            continue
-
-        if remaining_settled <= ZERO:
-            unsettled_principal += principal
-            unsettled_profit += profit
-            unsettled_penalty += penalty
-            unsettled_total += amount
-            continue
-
-        if remaining_settled >= amount:
-            remaining_settled -= amount
-            settled_principal += principal
-            settled_profit += profit
-            settled_penalty += penalty
-            continue
-
-        # Partial cover of this payment
-        covered = remaining_settled
-        uncovered = amount - covered
-        ratio_uncovered = uncovered / amount
-        part_principal = (principal * ratio_uncovered).quantize(TWOPLACES)
-        part_profit = (profit * ratio_uncovered).quantize(TWOPLACES)
-        part_penalty = (uncovered - part_principal - part_profit).quantize(TWOPLACES)
-        unsettled_principal += part_principal
-        unsettled_profit += part_profit
-        unsettled_penalty += part_penalty
-        unsettled_total += uncovered
-        settled_principal += (principal - part_principal).quantize(TWOPLACES)
-        settled_profit += (profit - part_profit).quantize(TWOPLACES)
-        settled_penalty += (penalty - part_penalty).quantize(TWOPLACES)
-        remaining_settled = ZERO
+    settled_principal, settled_profit, settled_penalty = sum_allocated_components(
+        db, finance_owner_id
+    )
 
     wallets = list_all_agent_wallets(db, finance_owner_id)
     wallet_unsettled = sum(
-        (Decimal(str(w.get("unsettled_balance", w.get("total_balance", 0)))) for w in wallets),
+        (
+            Decimal(str(w.get("unsettled_balance", w.get("total_balance", 0))))
+            for w in wallets
+        ),
         ZERO,
     ).quantize(TWOPLACES)
 
-    # Prefer live wallet total if FIFO drift from rounding; scale all three.
+    unsettled_principal = unsettled_principal.quantize(TWOPLACES)
+    unsettled_profit = unsettled_profit.quantize(TWOPLACES)
+    unsettled_penalty = unsettled_penalty.quantize(TWOPLACES)
+    unsettled_total = unsettled_total.quantize(TWOPLACES)
+
+    # Soft scale only for tiny drift vs live wallet (rounding).
     if wallet_unsettled != unsettled_total and unsettled_total > ZERO:
-        scale = wallet_unsettled / unsettled_total
-        unsettled_principal = (unsettled_principal * scale).quantize(TWOPLACES)
-        unsettled_profit = (unsettled_profit * scale).quantize(TWOPLACES)
-        unsettled_penalty = (
-            wallet_unsettled - unsettled_principal - unsettled_profit
-        ).quantize(TWOPLACES)
-        unsettled_total = wallet_unsettled
+        drift = abs(wallet_unsettled - unsettled_total)
+        if drift <= Decimal("0.05"):
+            scale = wallet_unsettled / unsettled_total
+            unsettled_principal = (unsettled_principal * scale).quantize(TWOPLACES)
+            unsettled_profit = (unsettled_profit * scale).quantize(TWOPLACES)
+            unsettled_penalty = (
+                wallet_unsettled - unsettled_principal - unsettled_profit
+            ).quantize(TWOPLACES)
+            unsettled_total = wallet_unsettled
     elif unsettled_total == ZERO and wallet_unsettled > ZERO:
-        # No payment history match — treat all unsettled wallet as principal risk
         unsettled_total = wallet_unsettled
         unsettled_principal = wallet_unsettled
         unsettled_profit = ZERO
@@ -157,9 +113,9 @@ def unsettled_collection_split(
         "capital_with_agents": unsettled_principal.quantize(TWOPLACES),
         "profit_with_agents": unsettled_profit.quantize(TWOPLACES),
         "penalty_with_agents": unsettled_penalty.quantize(TWOPLACES),
-        "settled_principal": settled_principal.quantize(TWOPLACES),
-        "settled_profit": settled_profit.quantize(TWOPLACES),
-        "settled_penalty": settled_penalty.quantize(TWOPLACES),
+        "settled_principal": settled_principal,
+        "settled_profit": settled_profit,
+        "settled_penalty": settled_penalty,
         "wallet_unsettled": wallet_unsettled,
     }
 
@@ -168,74 +124,17 @@ def split_settlement_amount(
     db: Session,
     finance_owner_id: int,
     settlement_amount: Decimal,
+    *,
+    agent_id: int | None = None,
 ) -> dict:
-    """Allocate a settlement amount against oldest unsettled collections (FIFO)."""
-    amount = Decimal(settlement_amount).quantize(TWOPLACES)
-    if amount <= ZERO:
-        return {
-            "settlement_amount": ZERO,
-            "principal_amount": ZERO,
-            "profit_amount": ZERO,
-            "penalty_amount": ZERO,
-        }
+    """Allocate a settlement amount against open collections (wallet order)."""
+    from backend.app.services.settlement_allocation_service import (
+        split_settlement_amount as _split,
+    )
 
-    payments = _agent_payments_oldest_first(db, finance_owner_id)
-    remaining_settled = _completed_settlement_total(db, finance_owner_id)
-
-    principal_part = ZERO
-    profit_part = ZERO
-    penalty_part = ZERO
-    need = amount
-
-    for payment in payments:
-        pay_amt, principal, profit, penalty = _payment_components(payment)
-        if pay_amt <= ZERO:
-            continue
-
-        if remaining_settled >= pay_amt:
-            remaining_settled -= pay_amt
-            continue
-
-        if remaining_settled > ZERO:
-            uncovered = pay_amt - remaining_settled
-            ratio = uncovered / pay_amt
-            unc_principal = (principal * ratio).quantize(TWOPLACES)
-            unc_profit = (profit * ratio).quantize(TWOPLACES)
-            unc_penalty = (uncovered - unc_principal - unc_profit).quantize(TWOPLACES)
-            remaining_settled = ZERO
-        else:
-            uncovered = pay_amt
-            unc_principal = principal
-            unc_profit = profit
-            unc_penalty = penalty
-
-        take = min(need, uncovered)
-        if take <= ZERO:
-            continue
-        ratio_take = take / uncovered
-        take_principal = (unc_principal * ratio_take).quantize(TWOPLACES)
-        take_profit = (unc_profit * ratio_take).quantize(TWOPLACES)
-        take_penalty = (take - take_principal - take_profit).quantize(TWOPLACES)
-        principal_part += take_principal
-        profit_part += take_profit
-        penalty_part += take_penalty
-        need -= take
-        if need <= ZERO:
-            break
-
-    if need > ZERO:
-        # Fallback: leftover treated as principal
-        principal_part += need
-
-    principal_part = principal_part.quantize(TWOPLACES)
-    profit_part = profit_part.quantize(TWOPLACES)
-    penalty_part = (amount - principal_part - profit_part).quantize(TWOPLACES)
-    return {
-        "settlement_amount": amount,
-        "principal_amount": principal_part,
-        "profit_amount": profit_part,
-        "penalty_amount": penalty_part,
-    }
+    return _split(
+        db, finance_owner_id, settlement_amount, agent_id=agent_id
+    )
 
 
 def get_available_to_lend(db: Session, finance_owner_id: int) -> Decimal:
@@ -247,8 +146,31 @@ def get_available_to_lend(db: Session, finance_owner_id: int) -> Decimal:
     return (ledger - split["capital_with_agents"] - owner_reserved).quantize(TWOPLACES)
 
 
-def get_capital_location_summary(db: Session, finance_owner_id: int) -> dict:
+def get_capital_location_summary(
+    db: Session,
+    finance_owner_id: int,
+    *,
+    apply_repairs: bool = True,
+) -> dict:
     from backend.app.services.owner_cash_service import get_owner_account_principal_reserved
+
+    if apply_repairs:
+        try:
+            from backend.app.services.capital_repair_service import (
+                ensure_standard_payment_ledger_parity,
+            )
+
+            ensure_standard_payment_ledger_parity(db, finance_owner_id)
+        except Exception:
+            db.rollback()
+        try:
+            from backend.app.services.settlement_allocation_service import (
+                ensure_settlement_allocations,
+            )
+
+            ensure_settlement_allocations(db, finance_owner_id)
+        except Exception:
+            db.rollback()
 
     account = get_or_create_capital_account(db, finance_owner_id)
     ledger_available = get_available_capital(db, finance_owner_id)
@@ -261,7 +183,7 @@ def get_capital_location_summary(db: Session, finance_owner_id: int) -> dict:
     total_added = get_total_capital_added(db, account.id)
 
     return {
-        "available_capital": available_to_lend,  # lending-safe number for UI primary card
+        "available_capital": available_to_lend,
         "ledger_capital": ledger_available,
         "available_to_lend": available_to_lend,
         "capital_with_agents": split["capital_with_agents"],

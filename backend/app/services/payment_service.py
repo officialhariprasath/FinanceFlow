@@ -876,6 +876,17 @@ def delete_payment(
             detail="Locked payments cannot be deleted. Request a reversal from the owner.",
         )
 
+    from backend.app.services.settlement_allocation_service import payment_has_allocations
+
+    if payment_has_allocations(db, payment.id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "This payment is linked to an approved settlement allocation and "
+                "cannot be deleted."
+            ),
+        )
+
     loan = (
         db.query(Loan)
         .filter(

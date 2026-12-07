@@ -157,6 +157,42 @@ def record_penalty_recognition(
     return transaction
 
 
+def record_profit_adjustment(
+    db: Session,
+    finance_owner_id: int,
+    amount: Decimal,
+    direction: LedgerDirection,
+    description: str,
+    reference_type: str = "PROFIT_ADJUSTMENT",
+    reference_id: int | None = None,
+) -> ProfitTransaction:
+    """Manual / reverse profit ledger adjustment (does not auto-commit)."""
+    amount = amount.quantize(TWOPLACES)
+    if amount <= ZERO:
+        raise ValueError("Profit adjustment amount must be positive.")
+    account = get_or_create_profit_account(db, finance_owner_id)
+    current = get_available_profit(db, finance_owner_id)
+    if direction == LedgerDirection.CREDIT:
+        new_balance = current + amount
+    else:
+        new_balance = current - amount
+
+    transaction = ProfitTransaction(
+        profit_account_id=account.id,
+        type=ProfitTransactionType.PROFIT_ADJUSTMENT.value,
+        amount=amount,
+        direction=direction.value if hasattr(direction, "value") else str(direction),
+        reference_type=reference_type,
+        reference_id=reference_id,
+        description=description,
+        balance_after=new_balance,
+        created_by=finance_owner_id,
+    )
+    db.add(transaction)
+    db.flush()
+    return transaction
+
+
 def get_total_penalty_earned(
     db: Session,
     finance_owner_id: int,
