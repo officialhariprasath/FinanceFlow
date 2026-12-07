@@ -50,6 +50,51 @@ def _loan_all_schedules(db: Session, loan_id: int) -> list[LoanSchedule]:
     )
 
 
+def _daily_loan_penalty_outstanding(
+    loan: Loan,
+    schedules: list[LoanSchedule],
+    *,
+    as_of: date,
+    settings=None,
+) -> Decimal:
+    """Sum late-fee still owed across installments (after current payment applied)."""
+    payables = compute_loan_payables_for_loan(
+        loan, schedules, as_of=as_of, settings=settings
+    )
+    total = ZERO
+    for payable in payables.values():
+        total += Decimal(payable.penalty_outstanding or ZERO)
+    return total.quantize(TWOPLACES)
+
+
+def _maybe_close_daily_loan_after_payment(
+    loan: Loan,
+    schedules: list[LoanSchedule],
+    *,
+    as_of: date,
+    settings=None,
+) -> None:
+    """Close only when principal is done AND no installment late fees remain.
+
+    DUE_ONLY can finish principal while assessed penalties are still open — those
+    loans must stay ACTIVE so penalty can still be collected.
+    """
+    if loan.remaining_principal > ZERO:
+        return
+    loan.remaining_principal = ZERO
+    penalty_left = _daily_loan_penalty_outstanding(
+        loan, schedules, as_of=as_of, settings=settings
+    )
+    if penalty_left > ZERO:
+        # Keep open for remaining late fees; clear any stale close stamp.
+        loan.closed_at = None
+        if loan.status == "CLOSED":
+            loan.status = "ACTIVE"
+        return
+    loan.status = "CLOSED"
+    loan.closed_at = datetime.utcnow()
+
+
 def _pending_for(
     schedule: LoanSchedule,
     loan: Loan,
@@ -469,11 +514,6 @@ def _create_daily_collection_payment(
     loan.total_interest_paid = loan.total_profit_paid
     loan.last_interest_calculated_on = last_date
 
-    if loan.remaining_principal <= ZERO:
-        loan.remaining_principal = ZERO
-        loan.status = "CLOSED"
-        loan.closed_at = datetime.utcnow()
-
     db_payment = Payment(
         finance_owner_id=finance_owner_id,
         loan_id=loan.id,
@@ -516,6 +556,11 @@ def _create_daily_collection_payment(
             settings=settings,
             paid_on=recorded_on,
         )
+
+    # After schedules reflect this payment: close only if principal + late fees done.
+    _maybe_close_daily_loan_after_payment(
+        loan, all_schedules, as_of=as_of, settings=settings
+    )
 
     if total_principal > ZERO:
         record_principal_recovery(
