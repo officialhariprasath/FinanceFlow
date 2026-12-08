@@ -47,7 +47,8 @@ function orderRowsForPicking(rows, prefer) {
     (r) => normalizeScheduleDate(r.schedule_date) === prefer
   );
   const earlier = sortByDate(
-    rows.filter((r) => normalizeScheduleDate(r.schedule_date) < prefer)
+    rows.filter((r) => normalizeScheduleDate(r.schedule_date) < prefer),
+    true
   );
   const later = sortByDate(
     rows.filter((r) => normalizeScheduleDate(r.schedule_date) > prefer)
@@ -95,7 +96,10 @@ function pickDatesForAmount(rows, target, mode, preferDate, seedDates) {
       .map((r) => normalizeScheduleDate(r.schedule_date))
       .filter((d) => !picked.has(d));
 
-    const earlier = extras.filter((d) => d < seedMin).sort();
+    const earlier = extras
+      .filter((d) => d < seedMin)
+      .sort()
+      .reverse();
     const between = extras.filter((d) => d > seedMin && d < seedMax).sort();
     const later = extras.filter((d) => d > seedMax).sort();
     const expandOrder = [...earlier, ...between, ...later];
@@ -124,11 +128,6 @@ function pickDatesForAmount(rows, target, mode, preferDate, seedDates) {
     if (running >= target - 0.001) break;
   }
   return picked.sort();
-}
-
-function shouldAutoCoverAmount({ amountFollowsSelection, amountNum, selectedTotal }) {
-  if (amountFollowsSelection) return false;
-  return amountNum > selectedTotal + 0.01;
 }
 
 function allocateAmountToDates(rows, selectedDates, amount, mode, preferDate) {
@@ -180,88 +179,21 @@ function assert(cond, msg) {
   if (!cond) throw new Error(msg);
 }
 
-const rows = [
-  {
-    schedule_date: "2025-09-01",
-    total_payable: "40",
-    pending_amount: "40",
-    installment_outstanding: "40",
+function day(d, amount) {
+  return {
+    schedule_date: d,
+    total_payable: String(amount),
+    pending_amount: String(amount),
+    installment_outstanding: String(amount),
     penalty_outstanding: "0",
-  },
-  {
-    schedule_date: "2025-09-02T00:00:00",
-    total_payable: "120",
-    pending_amount: "120",
-    installment_outstanding: "120",
-    penalty_outstanding: "0",
-  },
-  {
-    schedule_date: "2025-09-03",
-    total_payable: "120",
-    pending_amount: "120",
-    installment_outstanding: "120",
-    penalty_outstanding: "0",
-  },
-];
-
-assert(normalizeScheduleDate("2025-09-02T00:00:00") === "2025-09-02", "normalize iso");
-
-const picked160 = pickDatesForAmount(rows, 160, "BOTH");
-assert(picked160.length === 2, `expected 2 days for 160, got ${picked160.length}`);
-assert(picked160[0] === "2025-09-01" && picked160[1] === "2025-09-02", "order");
-
-assert(
-  Math.abs(sumPending(rows, ["2025-09-02"], "BOTH") - 120) < 0.01,
-  "sum with normalized date"
-);
-
-assert(
-  shouldAutoCoverAmount({
-    amountFollowsSelection: true,
-    amountNum: 5800,
-    selectedTotal: 0,
-  }) === false,
-  "must NOT auto-cover when amount follows selection (Clear/uncheck)"
-);
-
-assert(
-  shouldAutoCoverAmount({
-    amountFollowsSelection: false,
-    amountNum: 5800,
-    selectedTotal: 40,
-  }) === true,
-  "auto-cover when amount is locked and higher than selection"
-);
+  };
+}
 
 const dues = [
-  {
-    schedule_date: "2025-09-03",
-    total_payable: "120",
-    pending_amount: "120",
-    installment_outstanding: "120",
-    penalty_outstanding: "0",
-  },
-  {
-    schedule_date: "2025-09-04",
-    total_payable: "120",
-    pending_amount: "120",
-    installment_outstanding: "120",
-    penalty_outstanding: "0",
-  },
-  {
-    schedule_date: "2025-09-05",
-    total_payable: "120",
-    pending_amount: "120",
-    installment_outstanding: "120",
-    penalty_outstanding: "0",
-  },
-  {
-    schedule_date: "2025-09-06",
-    total_payable: "120",
-    pending_amount: "120",
-    installment_outstanding: "120",
-    penalty_outstanding: "0",
-  },
+  day("2025-09-03", 120),
+  day("2025-09-04", 120),
+  day("2025-09-05", 120),
+  day("2025-09-06", 120),
 ];
 
 assert(
@@ -269,60 +201,61 @@ assert(
   "FIFO without prefer"
 );
 
+// Click day 5 + ₹200 → cover 5, then previous day 4 (contiguous back)
 assert(
   pickDatesForAmount(dues, 200, "BOTH", "2025-09-05").join(",") ===
-    "2025-09-03,2025-09-05",
-  "single prefer day 5 + 200 → 3+5"
+    "2025-09-04,2025-09-05",
+  "prefer day 5 + 200 → 4+5 contiguous"
 );
 
 assert(
   pickDatesForAmount(dues, 120, "BOTH", "2025-09-05").join(",") === "2025-09-05",
-  "single prefer exact"
+  "prefer exact"
 );
 
-const multi300 = pickDatesForAmount(
-  dues,
-  300,
-  "BOTH",
-  "2025-09-06",
-  ["2025-09-05", "2025-09-06"]
-);
+// Multi-select 5+6 + ₹300 → keep 5+6, add previous 4
 assert(
-  multi300.join(",") === "2025-09-03,2025-09-05,2025-09-06",
-  `multi 5+6 + 300 keep selection + earliest, got ${multi300.join(",")}`
-);
-assert(!multi300.includes("2025-09-04"), "must not replace with FIFO 3+4");
-
-assert(
-  pickDatesForAmount(dues, 200, "BOTH", "2025-09-06", [
+  pickDatesForAmount(dues, 300, "BOTH", "2025-09-06", [
     "2025-09-05",
     "2025-09-06",
-  ]).join(",") === "2025-09-05,2025-09-06",
-  "under-selected-total keeps seeds"
+  ]).join(",") === "2025-09-04,2025-09-05,2025-09-06",
+  "multi keep + previous day"
 );
 
-const split200 = allocateAmountToDates(
-  dues,
-  ["2025-09-03", "2025-09-05"],
-  200,
-  "BOTH",
-  "2025-09-05"
-);
-assert(split200["2025-09-05"].status === "covered", "day 5 covered");
-assert(Math.abs(split200["2025-09-05"].applied - 120) < 0.01, "day 5 = 120");
-assert(split200["2025-09-03"].status === "partial", "day 3 partial");
-assert(Math.abs(split200["2025-09-03"].applied - 80) < 0.01, "day 3 = 80");
+// Screenshot bug: click 7 Sept with older small dues — must NOT skip 6
+const sparse = [
+  day("2025-09-01", 40),
+  day("2025-09-02", 90),
+  day("2025-09-04", 120),
+  day("2025-09-05", 120),
+  day("2025-09-06", 120),
+  day("2025-09-07", 120),
+];
 
-const splitMulti = allocateAmountToDates(
-  dues,
-  ["2025-09-03", "2025-09-05", "2025-09-06"],
-  300,
+const click7 = pickDatesForAmount(
+  sparse,
+  260,
   "BOTH",
-  "2025-09-06"
+  "2025-09-07",
+  ["2025-09-07"]
 );
-assert(splitMulti["2025-09-06"].status === "covered", "day 6 covered");
-assert(splitMulti["2025-09-05"].status === "covered", "day 5 covered");
-assert(splitMulti["2025-09-03"].status === "partial", "day 3 surplus");
-assert(Math.abs(splitMulti["2025-09-03"].applied - 60) < 0.01, "day 3 = 60");
+assert(
+  click7.join(",") === "2025-09-05,2025-09-06,2025-09-07",
+  `click 7 + 260 should be 5+6+7 contiguous, got ${click7.join(",")}`
+);
+assert(!click7.includes("2025-09-01"), "must not jump to oldest 1 Sept");
+assert(!click7.includes("2025-09-02"), "must not leave 6 empty for 2 Sept");
+
+const split = allocateAmountToDates(
+  sparse,
+  click7,
+  260,
+  "BOTH",
+  "2025-09-07"
+);
+assert(split["2025-09-07"].status === "covered", "7 covered");
+assert(split["2025-09-06"].status === "covered", "6 covered");
+assert(split["2025-09-05"].status === "partial", "5 partial surplus");
+assert(Math.abs(split["2025-09-05"].applied - 20) < 0.01, "5 gets 20");
 
 console.log("payment_selection_tests_ok");

@@ -226,14 +226,14 @@ def _expand_schedules_for_amount(
         first_date = min(s.schedule_date for s in expanded)
         last_date = max(s.schedule_date for s in expanded)
         open_rows = get_open_schedules_for_loan(db, loan.id)
-        nxt = next(
-            (
-                s
-                for s in open_rows
-                if s.id not in known_ids and s.schedule_date < first_date
-            ),
-            None,
-        )
+        # Walk backward from the current selection (nearest previous day),
+        # not oldest-first — avoids skipping neighbors like day 6 when day 7 is clicked.
+        earlier = [
+            s
+            for s in open_rows
+            if s.id not in known_ids and s.schedule_date < first_date
+        ]
+        nxt = earlier[-1] if earlier else None
         if nxt is None:
             nxt = next(
                 (

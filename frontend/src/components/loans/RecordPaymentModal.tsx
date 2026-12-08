@@ -730,7 +730,7 @@ export default function RecordPaymentModal({
                   <span className="font-medium text-amber-800 dark:text-amber-200">
                     Amber = partial left
                   </span>
-                  {" — clicked day first, then earlier dues."}
+                  {" — clicked day first, then previous days."}
                 </p>
               )}
 

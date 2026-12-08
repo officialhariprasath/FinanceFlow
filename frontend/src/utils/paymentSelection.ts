@@ -48,7 +48,7 @@ function sortByDate(
   });
 }
 
-/** Discover which days to select: clicked day, then earlier arrears, then later. */
+/** Discover which days to select: clicked day, then previous days, then later. */
 function orderRowsForPicking(
   rows: UnpaidSchedule[],
   prefer: string
@@ -56,8 +56,10 @@ function orderRowsForPicking(
   const anchor = rows.filter(
     (r) => normalizeScheduleDate(r.schedule_date) === prefer
   );
+  // Walk backward from the clicked day (6 before 5 before 1), never oldest-first.
   const earlier = sortByDate(
-    rows.filter((r) => normalizeScheduleDate(r.schedule_date) < prefer)
+    rows.filter((r) => normalizeScheduleDate(r.schedule_date) < prefer),
+    true
   );
   const later = sortByDate(
     rows.filter((r) => normalizeScheduleDate(r.schedule_date) > prefer)
@@ -90,9 +92,9 @@ function orderRowsForAllocating(
  * Pick unpaid days whose mode totals cover `target`.
  *
  * Without `preferDate`: earliest unpaid first (classic FIFO).
- * With `preferDate`: that day first, then later days, then earlier arrears.
+ * With `preferDate`: that day first, then previous unpaid days, then later.
  * With `seedDates`: never drop the user's multi-selection — only add days
- * until the amount is covered (surplus to earlier unpaid first).
+ * until the amount is covered (previous day before the selection first).
  * Returned dates are sorted ascending for stable checkbox UI.
  */
 export function pickDatesForAmount(
@@ -127,8 +129,12 @@ export function pickDatesForAmount(
       .map((r) => normalizeScheduleDate(r.schedule_date))
       .filter((d) => !picked.has(d));
 
-    // Surplus: earlier arrears first, then gaps, then later days.
-    const earlier = extras.filter((d) => d < seedMin).sort();
+    // Surplus walks backward from the selection (day before first), fills gaps,
+    // then later days — never jumps to the oldest unpaid while skipping neighbors.
+    const earlier = extras
+      .filter((d) => d < seedMin)
+      .sort()
+      .reverse();
     const between = extras.filter((d) => d > seedMin && d < seedMax).sort();
     const later = extras.filter((d) => d > seedMax).sort();
     const expandOrder = [...earlier, ...between, ...later];
