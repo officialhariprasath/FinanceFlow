@@ -27,8 +27,8 @@ def test_order_prefers_clicked_day_then_earlier():
     ordered = _order_schedules_for_allocation(rows, date(2025, 9, 5))
     assert [s.schedule_date.isoformat() for s in ordered] == [
         "2025-09-05",
-        "2025-09-03",
         "2025-09-04",
+        "2025-09-03",
     ]
 
 
@@ -37,6 +37,17 @@ def test_order_prefers_day_with_only_anchor_and_arrears():
     rows = [_sched("2025-09-03"), _sched("2025-09-05")]
     ordered = _order_schedules_for_allocation(rows, date(2025, 9, 5))
     assert [s.schedule_date.isoformat() for s in ordered] == [
+        "2025-09-05",
+        "2025-09-03",
+    ]
+
+
+def test_order_multi_select_fills_chosen_days_before_arrears():
+    """Select days 5+6 with surplus day 3 → pay 6, then 5, then 3."""
+    rows = [_sched("2025-09-03"), _sched("2025-09-05"), _sched("2025-09-06")]
+    ordered = _order_schedules_for_allocation(rows, date(2025, 9, 6))
+    assert [s.schedule_date.isoformat() for s in ordered] == [
+        "2025-09-06",
         "2025-09-05",
         "2025-09-03",
     ]

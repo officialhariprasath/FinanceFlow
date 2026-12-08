@@ -36,23 +36,110 @@ export function sumPending(
     .reduce((sum, r) => sum + rowModeAmount(r, mode), 0);
 }
 
+function sortByDate(
+  rows: UnpaidSchedule[],
+  descending = false
+): UnpaidSchedule[] {
+  return [...rows].sort((a, b) => {
+    const cmp = normalizeScheduleDate(a.schedule_date).localeCompare(
+      normalizeScheduleDate(b.schedule_date)
+    );
+    return descending ? -cmp : cmp;
+  });
+}
+
+/** Discover which days to select: clicked day, then earlier arrears, then later. */
+function orderRowsForPicking(
+  rows: UnpaidSchedule[],
+  prefer: string
+): UnpaidSchedule[] {
+  const anchor = rows.filter(
+    (r) => normalizeScheduleDate(r.schedule_date) === prefer
+  );
+  const earlier = sortByDate(
+    rows.filter((r) => normalizeScheduleDate(r.schedule_date) < prefer)
+  );
+  const later = sortByDate(
+    rows.filter((r) => normalizeScheduleDate(r.schedule_date) > prefer)
+  );
+  return [...anchor, ...earlier, ...later];
+}
+
+/**
+ * Apply cash on an already-chosen set: clicked day, then later chosen days,
+ * then earlier days newest-first so multi-select stays covered before arrears.
+ */
+function orderRowsForAllocating(
+  rows: UnpaidSchedule[],
+  prefer: string
+): UnpaidSchedule[] {
+  const anchor = rows.filter(
+    (r) => normalizeScheduleDate(r.schedule_date) === prefer
+  );
+  const later = sortByDate(
+    rows.filter((r) => normalizeScheduleDate(r.schedule_date) > prefer)
+  );
+  const earlier = sortByDate(
+    rows.filter((r) => normalizeScheduleDate(r.schedule_date) < prefer),
+    true
+  );
+  return [...anchor, ...later, ...earlier];
+}
+
 /**
  * Pick unpaid days whose mode totals cover `target`.
  *
  * Without `preferDate`: earliest unpaid first (classic FIFO).
- * With `preferDate`: that day first, then earlier arrears (asc), then later days.
+ * With `preferDate`: that day first, then later days, then earlier arrears.
+ * With `seedDates`: never drop the user's multi-selection — only add days
+ * until the amount is covered (surplus to earlier unpaid first).
  * Returned dates are sorted ascending for stable checkbox UI.
  */
 export function pickDatesForAmount(
   rows: UnpaidSchedule[],
   target: number,
   mode: AllocationMode,
-  preferDate?: string | null
+  preferDate?: string | null,
+  seedDates?: string[] | null
 ): string[] {
   if (!(target > 0)) return [];
 
   const eligible = rows.filter((r) => rowModeAmount(r, mode) > 0.009);
   if (eligible.length === 0) return [];
+
+  const seeds = [
+    ...new Set((seedDates ?? []).map(normalizeScheduleDate).filter(Boolean)),
+  ].filter((d) =>
+    eligible.some((r) => normalizeScheduleDate(r.schedule_date) === d)
+  );
+
+  if (seeds.length > 0) {
+    const picked = new Set(seeds);
+    let running = sumPending(rows, seeds, mode);
+    if (running + 0.001 >= target) {
+      return [...picked].sort();
+    }
+
+    const sortedSeeds = [...picked].sort();
+    const seedMin = sortedSeeds[0];
+    const seedMax = sortedSeeds[sortedSeeds.length - 1];
+    const extras = eligible
+      .map((r) => normalizeScheduleDate(r.schedule_date))
+      .filter((d) => !picked.has(d));
+
+    // Surplus: earlier arrears first, then gaps, then later days.
+    const earlier = extras.filter((d) => d < seedMin).sort();
+    const between = extras.filter((d) => d > seedMin && d < seedMax).sort();
+    const later = extras.filter((d) => d > seedMax).sort();
+    const expandOrder = [...earlier, ...between, ...later];
+
+    for (const d of expandOrder) {
+      if (running + 0.001 >= target) break;
+      picked.add(d);
+      running += sumPending(rows, [d], mode);
+    }
+    return [...picked].sort();
+  }
 
   const prefer = preferDate ? normalizeScheduleDate(preferDate) : "";
   const hasPrefer = Boolean(
@@ -60,21 +147,9 @@ export function pickDatesForAmount(
       eligible.some((r) => normalizeScheduleDate(r.schedule_date) === prefer)
   );
 
-  let ordered: UnpaidSchedule[];
-  if (hasPrefer) {
-    const before = eligible.filter(
-      (r) => normalizeScheduleDate(r.schedule_date) < prefer
-    );
-    const anchor = eligible.filter(
-      (r) => normalizeScheduleDate(r.schedule_date) === prefer
-    );
-    const after = eligible.filter(
-      (r) => normalizeScheduleDate(r.schedule_date) > prefer
-    );
-    ordered = [...anchor, ...before, ...after];
-  } else {
-    ordered = eligible;
-  }
+  const ordered = hasPrefer
+    ? orderRowsForPicking(eligible, prefer)
+    : eligible;
 
   let running = 0;
   const picked: string[] = [];
@@ -143,33 +218,9 @@ export function allocateAmountToDates(
 
   const prefer = preferDate ? normalizeScheduleDate(preferDate) : "";
   const hasPrefer = Boolean(prefer && result[prefer]);
-  let ordered: UnpaidSchedule[];
-  if (hasPrefer) {
-    const before = selectedRows
-      .filter((r) => normalizeScheduleDate(r.schedule_date) < prefer)
-      .sort((a, b) =>
-        normalizeScheduleDate(a.schedule_date).localeCompare(
-          normalizeScheduleDate(b.schedule_date)
-        )
-      );
-    const anchor = selectedRows.filter(
-      (r) => normalizeScheduleDate(r.schedule_date) === prefer
-    );
-    const after = selectedRows
-      .filter((r) => normalizeScheduleDate(r.schedule_date) > prefer)
-      .sort((a, b) =>
-        normalizeScheduleDate(a.schedule_date).localeCompare(
-          normalizeScheduleDate(b.schedule_date)
-        )
-      );
-    ordered = [...anchor, ...before, ...after];
-  } else {
-    ordered = [...selectedRows].sort((a, b) =>
-      normalizeScheduleDate(a.schedule_date).localeCompare(
-        normalizeScheduleDate(b.schedule_date)
-      )
-    );
-  }
+  const ordered = hasPrefer
+    ? orderRowsForAllocating(selectedRows, prefer)
+    : sortByDate(selectedRows);
 
   let remainingCash = amount;
   for (const row of ordered) {

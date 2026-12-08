@@ -357,11 +357,13 @@ export default function RecordPaymentModal({
         : selectedDates[0]) ||
       anchorDate.current ||
       null;
+    // Keep the user's multi-selection; only add earlier dues for surplus.
     const picked = pickDatesForAmount(
       unpaidSchedules,
       amountNum,
       allocationMode,
-      prefer
+      prefer,
+      selectedDates
     );
     if (picked.length === 0) return;
     const same =
@@ -456,7 +458,8 @@ export default function RecordPaymentModal({
       unpaidSchedules,
       target,
       allocationMode,
-      prefer
+      prefer,
+      selectedDates.length > 0 ? selectedDates : null
     );
     if (picked.length > 0) {
       amountFollowsSelection.current = false; // keep typed amount

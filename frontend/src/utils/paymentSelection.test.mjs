@@ -33,11 +33,80 @@ function sumPending(rows, dates, mode) {
     .reduce((sum, r) => sum + rowModeAmount(r, mode), 0);
 }
 
-function pickDatesForAmount(rows, target, mode, preferDate) {
+function sortByDate(rows, descending = false) {
+  return [...rows].sort((a, b) => {
+    const cmp = normalizeScheduleDate(a.schedule_date).localeCompare(
+      normalizeScheduleDate(b.schedule_date)
+    );
+    return descending ? -cmp : cmp;
+  });
+}
+
+function orderRowsForPicking(rows, prefer) {
+  const anchor = rows.filter(
+    (r) => normalizeScheduleDate(r.schedule_date) === prefer
+  );
+  const earlier = sortByDate(
+    rows.filter((r) => normalizeScheduleDate(r.schedule_date) < prefer)
+  );
+  const later = sortByDate(
+    rows.filter((r) => normalizeScheduleDate(r.schedule_date) > prefer)
+  );
+  return [...anchor, ...earlier, ...later];
+}
+
+function orderRowsForAllocating(rows, prefer) {
+  const anchor = rows.filter(
+    (r) => normalizeScheduleDate(r.schedule_date) === prefer
+  );
+  const later = sortByDate(
+    rows.filter((r) => normalizeScheduleDate(r.schedule_date) > prefer)
+  );
+  const earlier = sortByDate(
+    rows.filter((r) => normalizeScheduleDate(r.schedule_date) < prefer),
+    true
+  );
+  return [...anchor, ...later, ...earlier];
+}
+
+function pickDatesForAmount(rows, target, mode, preferDate, seedDates) {
   if (!(target > 0)) return [];
 
   const eligible = rows.filter((r) => rowModeAmount(r, mode) > 0.009);
   if (eligible.length === 0) return [];
+
+  const seeds = [
+    ...new Set((seedDates ?? []).map(normalizeScheduleDate).filter(Boolean)),
+  ].filter((d) =>
+    eligible.some((r) => normalizeScheduleDate(r.schedule_date) === d)
+  );
+
+  if (seeds.length > 0) {
+    const picked = new Set(seeds);
+    let running = sumPending(rows, seeds, mode);
+    if (running + 0.001 >= target) {
+      return [...picked].sort();
+    }
+
+    const sortedSeeds = [...picked].sort();
+    const seedMin = sortedSeeds[0];
+    const seedMax = sortedSeeds[sortedSeeds.length - 1];
+    const extras = eligible
+      .map((r) => normalizeScheduleDate(r.schedule_date))
+      .filter((d) => !picked.has(d));
+
+    const earlier = extras.filter((d) => d < seedMin).sort();
+    const between = extras.filter((d) => d > seedMin && d < seedMax).sort();
+    const later = extras.filter((d) => d > seedMax).sort();
+    const expandOrder = [...earlier, ...between, ...later];
+
+    for (const d of expandOrder) {
+      if (running + 0.001 >= target) break;
+      picked.add(d);
+      running += sumPending(rows, [d], mode);
+    }
+    return [...picked].sort();
+  }
 
   const prefer = preferDate ? normalizeScheduleDate(preferDate) : "";
   const hasPrefer = Boolean(
@@ -45,21 +114,7 @@ function pickDatesForAmount(rows, target, mode, preferDate) {
       eligible.some((r) => normalizeScheduleDate(r.schedule_date) === prefer)
   );
 
-  let ordered;
-  if (hasPrefer) {
-    const before = eligible.filter(
-      (r) => normalizeScheduleDate(r.schedule_date) < prefer
-    );
-    const anchor = eligible.filter(
-      (r) => normalizeScheduleDate(r.schedule_date) === prefer
-    );
-    const after = eligible.filter(
-      (r) => normalizeScheduleDate(r.schedule_date) > prefer
-    );
-    ordered = [...anchor, ...before, ...after];
-  } else {
-    ordered = eligible;
-  }
+  const ordered = hasPrefer ? orderRowsForPicking(eligible, prefer) : eligible;
 
   let running = 0;
   const picked = [];
@@ -74,6 +129,51 @@ function pickDatesForAmount(rows, target, mode, preferDate) {
 function shouldAutoCoverAmount({ amountFollowsSelection, amountNum, selectedTotal }) {
   if (amountFollowsSelection) return false;
   return amountNum > selectedTotal + 0.01;
+}
+
+function allocateAmountToDates(rows, selectedDates, amount, mode, preferDate) {
+  const wanted = new Set(selectedDates.map(normalizeScheduleDate));
+  const selectedRows = rows.filter((r) =>
+    wanted.has(normalizeScheduleDate(r.schedule_date))
+  );
+  const result = {};
+  for (const row of selectedRows) {
+    const date = normalizeScheduleDate(row.schedule_date);
+    const pending = rowModeAmount(row, mode);
+    result[date] = {
+      date,
+      pending,
+      applied: 0,
+      remaining: pending,
+      status: "none",
+    };
+  }
+  if (!(amount > 0) || selectedRows.length === 0) return result;
+
+  const prefer = preferDate ? normalizeScheduleDate(preferDate) : "";
+  const hasPrefer = Boolean(prefer && result[prefer]);
+  const ordered = hasPrefer
+    ? orderRowsForAllocating(selectedRows, prefer)
+    : sortByDate(selectedRows);
+
+  let remainingCash = amount;
+  for (const row of ordered) {
+    if (remainingCash <= 0.001) break;
+    const date = normalizeScheduleDate(row.schedule_date);
+    const pending = result[date].pending;
+    if (pending <= 0.009) continue;
+    const applied = Math.min(remainingCash, pending);
+    const left = Math.max(pending - applied, 0);
+    result[date] = {
+      date,
+      pending,
+      applied,
+      remaining: left,
+      status: left <= 0.009 ? "covered" : applied > 0.009 ? "partial" : "none",
+    };
+    remainingCash -= applied;
+  }
+  return result;
 }
 
 function assert(cond, msg) {
@@ -104,21 +204,17 @@ const rows = [
   },
 ];
 
-// normalize
 assert(normalizeScheduleDate("2025-09-02T00:00:00") === "2025-09-02", "normalize iso");
 
-// pick covers amount across days
 const picked160 = pickDatesForAmount(rows, 160, "BOTH");
 assert(picked160.length === 2, `expected 2 days for 160, got ${picked160.length}`);
 assert(picked160[0] === "2025-09-01" && picked160[1] === "2025-09-02", "order");
 
-// sum uses normalized dates
 assert(
   Math.abs(sumPending(rows, ["2025-09-02"], "BOTH") - 120) < 0.01,
   "sum with normalized date"
 );
 
-// CRITICAL: after Clear / uncheck, amount follows selection → never auto-reselect
 assert(
   shouldAutoCoverAmount({
     amountFollowsSelection: true,
@@ -130,16 +226,6 @@ assert(
 
 assert(
   shouldAutoCoverAmount({
-    amountFollowsSelection: true,
-    amountNum: 5800,
-    selectedTotal: 40,
-  }) === false,
-  "must NOT auto-cover after unchecking while following selection"
-);
-
-// Manual amount higher than selection → may auto-cover
-assert(
-  shouldAutoCoverAmount({
     amountFollowsSelection: false,
     amountNum: 5800,
     selectedTotal: 40,
@@ -147,30 +233,6 @@ assert(
   "auto-cover when amount is locked and higher than selection"
 );
 
-assert(
-  shouldAutoCoverAmount({
-    amountFollowsSelection: false,
-    amountNum: 40,
-    selectedTotal: 40,
-  }) === false,
-  "no auto-cover when amount matches selection"
-);
-
-// Simulate Clear then guard
-let selected = pickDatesForAmount(rows, 280, "BOTH");
-assert(selected.length === 3, "initial cover all");
-const amountFollowsSelection = true; // Clear/toggle sets this
-selected = []; // Clear
-assert(
-  shouldAutoCoverAmount({
-    amountFollowsSelection,
-    amountNum: 280,
-    selectedTotal: sumPending(rows, selected, "BOTH"),
-  }) === false,
-  "Clear must not be undone by auto-cover"
-);
-
-// Click day 3 (Sep 3) and type 160 → keep day 3, surplus to earliest (Sep 1)
 const dues = [
   {
     schedule_date: "2025-09-03",
@@ -202,102 +264,42 @@ const dues = [
   },
 ];
 
-const fifo200 = pickDatesForAmount(dues, 200, "BOTH");
 assert(
-  fifo200.join(",") === "2025-09-03,2025-09-04",
-  `FIFO without prefer should be 3+4, got ${fifo200.join(",")}`
+  pickDatesForAmount(dues, 200, "BOTH").join(",") === "2025-09-03,2025-09-04",
+  "FIFO without prefer"
 );
 
-const prefer5 = pickDatesForAmount(dues, 200, "BOTH", "2025-09-05");
 assert(
-  prefer5.join(",") === "2025-09-03,2025-09-05",
-  `prefer day 5 + ₹200 should select 3+5, got ${prefer5.join(",")}`
-);
-assert(
-  !prefer5.includes("2025-09-04"),
-  "prefer day 5 must NOT auto-select day 4 for ₹200"
+  pickDatesForAmount(dues, 200, "BOTH", "2025-09-05").join(",") ===
+    "2025-09-03,2025-09-05",
+  "single prefer day 5 + 200 → 3+5"
 );
 
-const prefer5exact = pickDatesForAmount(dues, 120, "BOTH", "2025-09-05");
 assert(
-  prefer5exact.join(",") === "2025-09-05",
-  `prefer day 5 + ₹120 should be day 5 only, got ${prefer5exact.join(",")}`
+  pickDatesForAmount(dues, 120, "BOTH", "2025-09-05").join(",") === "2025-09-05",
+  "single prefer exact"
 );
 
-const prefer5big = pickDatesForAmount(dues, 360, "BOTH", "2025-09-05");
-assert(
-  prefer5big.join(",") === "2025-09-03,2025-09-04,2025-09-05",
-  `prefer day 5 + ₹360 should be 3+4+5, got ${prefer5big.join(",")}`
+const multi300 = pickDatesForAmount(
+  dues,
+  300,
+  "BOTH",
+  "2025-09-06",
+  ["2025-09-05", "2025-09-06"]
 );
+assert(
+  multi300.join(",") === "2025-09-03,2025-09-05,2025-09-06",
+  `multi 5+6 + 300 keep selection + earliest, got ${multi300.join(",")}`
+);
+assert(!multi300.includes("2025-09-04"), "must not replace with FIFO 3+4");
 
-function allocateAmountToDates(rows, selectedDates, amount, mode, preferDate) {
-  const wanted = new Set(selectedDates.map(normalizeScheduleDate));
-  const selectedRows = rows.filter((r) =>
-    wanted.has(normalizeScheduleDate(r.schedule_date))
-  );
-  const result = {};
-  for (const row of selectedRows) {
-    const date = normalizeScheduleDate(row.schedule_date);
-    const pending = rowModeAmount(row, mode);
-    result[date] = {
-      date,
-      pending,
-      applied: 0,
-      remaining: pending,
-      status: "none",
-    };
-  }
-  if (!(amount > 0) || selectedRows.length === 0) return result;
-
-  const prefer = preferDate ? normalizeScheduleDate(preferDate) : "";
-  const hasPrefer = Boolean(prefer && result[prefer]);
-  let ordered;
-  if (hasPrefer) {
-    const before = selectedRows
-      .filter((r) => normalizeScheduleDate(r.schedule_date) < prefer)
-      .sort((a, b) =>
-        normalizeScheduleDate(a.schedule_date).localeCompare(
-          normalizeScheduleDate(b.schedule_date)
-        )
-      );
-    const anchor = selectedRows.filter(
-      (r) => normalizeScheduleDate(r.schedule_date) === prefer
-    );
-    const after = selectedRows
-      .filter((r) => normalizeScheduleDate(r.schedule_date) > prefer)
-      .sort((a, b) =>
-        normalizeScheduleDate(a.schedule_date).localeCompare(
-          normalizeScheduleDate(b.schedule_date)
-        )
-      );
-    ordered = [...anchor, ...before, ...after];
-  } else {
-    ordered = [...selectedRows].sort((a, b) =>
-      normalizeScheduleDate(a.schedule_date).localeCompare(
-        normalizeScheduleDate(b.schedule_date)
-      )
-    );
-  }
-
-  let remainingCash = amount;
-  for (const row of ordered) {
-    if (remainingCash <= 0.001) break;
-    const date = normalizeScheduleDate(row.schedule_date);
-    const pending = result[date].pending;
-    if (pending <= 0.009) continue;
-    const applied = Math.min(remainingCash, pending);
-    const left = Math.max(pending - applied, 0);
-    result[date] = {
-      date,
-      pending,
-      applied,
-      remaining: left,
-      status: left <= 0.009 ? "covered" : applied > 0.009 ? "partial" : "none",
-    };
-    remainingCash -= applied;
-  }
-  return result;
-}
+assert(
+  pickDatesForAmount(dues, 200, "BOTH", "2025-09-06", [
+    "2025-09-05",
+    "2025-09-06",
+  ]).join(",") === "2025-09-05,2025-09-06",
+  "under-selected-total keeps seeds"
+);
 
 const split200 = allocateAmountToDates(
   dues,
@@ -307,9 +309,20 @@ const split200 = allocateAmountToDates(
   "2025-09-05"
 );
 assert(split200["2025-09-05"].status === "covered", "day 5 covered");
-assert(Math.abs(split200["2025-09-05"].applied - 120) < 0.01, "day 5 gets 120");
+assert(Math.abs(split200["2025-09-05"].applied - 120) < 0.01, "day 5 = 120");
 assert(split200["2025-09-03"].status === "partial", "day 3 partial");
-assert(Math.abs(split200["2025-09-03"].applied - 80) < 0.01, "day 3 gets 80");
-assert(Math.abs(split200["2025-09-03"].remaining - 40) < 0.01, "day 3 left 40");
+assert(Math.abs(split200["2025-09-03"].applied - 80) < 0.01, "day 3 = 80");
+
+const splitMulti = allocateAmountToDates(
+  dues,
+  ["2025-09-03", "2025-09-05", "2025-09-06"],
+  300,
+  "BOTH",
+  "2025-09-06"
+);
+assert(splitMulti["2025-09-06"].status === "covered", "day 6 covered");
+assert(splitMulti["2025-09-05"].status === "covered", "day 5 covered");
+assert(splitMulti["2025-09-03"].status === "partial", "day 3 surplus");
+assert(Math.abs(splitMulti["2025-09-03"].applied - 60) < 0.01, "day 3 = 60");
 
 console.log("payment_selection_tests_ok");

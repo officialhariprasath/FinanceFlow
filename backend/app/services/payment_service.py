@@ -176,8 +176,9 @@ def _order_schedules_for_allocation(
     prefer_date: date | None,
 ) -> list[LoanSchedule]:
     """
-    Apply cash to the preferred (clicked / collection) day first, then the
-    remaining selected days in date order (arrears before later days).
+    Apply cash to the preferred (clicked / collection) day first, then later
+    selected days, then earlier arrears — so multi-select keeps chosen days
+    covered and only surplus goes back to earlier dues.
     """
     if not schedules:
         return schedules
@@ -187,8 +188,15 @@ def _order_schedules_for_allocation(
     prefer = [s for s in chronological if s.schedule_date == prefer_date]
     if not prefer:
         return chronological
-    others = [s for s in chronological if s.schedule_date != prefer_date]
-    return prefer + others
+    later = [s for s in chronological if s.schedule_date > prefer_date]
+    # Newest-first among earlier days so multi-select (e.g. 5+6) stays covered
+    # before surplus lands on the oldest arrears.
+    earlier = sorted(
+        [s for s in chronological if s.schedule_date < prefer_date],
+        key=lambda s: s.schedule_date,
+        reverse=True,
+    )
+    return prefer + later + earlier
 
 
 def _expand_schedules_for_amount(
