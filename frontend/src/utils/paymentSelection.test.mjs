@@ -230,4 +230,86 @@ assert(
   `prefer day 5 + ₹360 should be 3+4+5, got ${prefer5big.join(",")}`
 );
 
+function allocateAmountToDates(rows, selectedDates, amount, mode, preferDate) {
+  const wanted = new Set(selectedDates.map(normalizeScheduleDate));
+  const selectedRows = rows.filter((r) =>
+    wanted.has(normalizeScheduleDate(r.schedule_date))
+  );
+  const result = {};
+  for (const row of selectedRows) {
+    const date = normalizeScheduleDate(row.schedule_date);
+    const pending = rowModeAmount(row, mode);
+    result[date] = {
+      date,
+      pending,
+      applied: 0,
+      remaining: pending,
+      status: "none",
+    };
+  }
+  if (!(amount > 0) || selectedRows.length === 0) return result;
+
+  const prefer = preferDate ? normalizeScheduleDate(preferDate) : "";
+  const hasPrefer = Boolean(prefer && result[prefer]);
+  let ordered;
+  if (hasPrefer) {
+    const before = selectedRows
+      .filter((r) => normalizeScheduleDate(r.schedule_date) < prefer)
+      .sort((a, b) =>
+        normalizeScheduleDate(a.schedule_date).localeCompare(
+          normalizeScheduleDate(b.schedule_date)
+        )
+      );
+    const anchor = selectedRows.filter(
+      (r) => normalizeScheduleDate(r.schedule_date) === prefer
+    );
+    const after = selectedRows
+      .filter((r) => normalizeScheduleDate(r.schedule_date) > prefer)
+      .sort((a, b) =>
+        normalizeScheduleDate(a.schedule_date).localeCompare(
+          normalizeScheduleDate(b.schedule_date)
+        )
+      );
+    ordered = [...anchor, ...before, ...after];
+  } else {
+    ordered = [...selectedRows].sort((a, b) =>
+      normalizeScheduleDate(a.schedule_date).localeCompare(
+        normalizeScheduleDate(b.schedule_date)
+      )
+    );
+  }
+
+  let remainingCash = amount;
+  for (const row of ordered) {
+    if (remainingCash <= 0.001) break;
+    const date = normalizeScheduleDate(row.schedule_date);
+    const pending = result[date].pending;
+    if (pending <= 0.009) continue;
+    const applied = Math.min(remainingCash, pending);
+    const left = Math.max(pending - applied, 0);
+    result[date] = {
+      date,
+      pending,
+      applied,
+      remaining: left,
+      status: left <= 0.009 ? "covered" : applied > 0.009 ? "partial" : "none",
+    };
+    remainingCash -= applied;
+  }
+  return result;
+}
+
+const split200 = allocateAmountToDates(
+  dues,
+  ["2025-09-03", "2025-09-05"],
+  200,
+  "BOTH",
+  "2025-09-05"
+);
+assert(split200["2025-09-05"].status === "covered", "day 5 covered");
+assert(Math.abs(split200["2025-09-05"].applied - 120) < 0.01, "day 5 gets 120");
+assert(split200["2025-09-03"].status === "partial", "day 3 partial");
+assert(Math.abs(split200["2025-09-03"].applied - 80) < 0.01, "day 3 gets 80");
+assert(Math.abs(split200["2025-09-03"].remaining - 40) < 0.01, "day 3 left 40");
+
 console.log("payment_selection_tests_ok");

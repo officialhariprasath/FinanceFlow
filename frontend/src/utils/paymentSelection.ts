@@ -99,3 +99,95 @@ export function shouldAutoCoverAmount(opts: {
   if (opts.amountFollowsSelection) return false;
   return opts.amountNum > opts.selectedTotal + 0.01;
 }
+
+export type DayApplicationStatus = "none" | "partial" | "covered";
+
+export type DayApplication = {
+  date: string;
+  pending: number;
+  applied: number;
+  remaining: number;
+  status: DayApplicationStatus;
+};
+
+/**
+ * Spread `amount` across selected days in prefer-date order
+ * (anchor → earlier arrears → later), matching backend allocation.
+ */
+export function allocateAmountToDates(
+  rows: UnpaidSchedule[],
+  selectedDates: string[],
+  amount: number,
+  mode: AllocationMode,
+  preferDate?: string | null
+): Record<string, DayApplication> {
+  const wanted = new Set(selectedDates.map(normalizeScheduleDate));
+  const selectedRows = rows.filter((r) =>
+    wanted.has(normalizeScheduleDate(r.schedule_date))
+  );
+
+  const result: Record<string, DayApplication> = {};
+  for (const row of selectedRows) {
+    const date = normalizeScheduleDate(row.schedule_date);
+    const pending = rowModeAmount(row, mode);
+    result[date] = {
+      date,
+      pending,
+      applied: 0,
+      remaining: pending,
+      status: "none",
+    };
+  }
+
+  if (!(amount > 0) || selectedRows.length === 0) return result;
+
+  const prefer = preferDate ? normalizeScheduleDate(preferDate) : "";
+  const hasPrefer = Boolean(prefer && result[prefer]);
+  let ordered: UnpaidSchedule[];
+  if (hasPrefer) {
+    const before = selectedRows
+      .filter((r) => normalizeScheduleDate(r.schedule_date) < prefer)
+      .sort((a, b) =>
+        normalizeScheduleDate(a.schedule_date).localeCompare(
+          normalizeScheduleDate(b.schedule_date)
+        )
+      );
+    const anchor = selectedRows.filter(
+      (r) => normalizeScheduleDate(r.schedule_date) === prefer
+    );
+    const after = selectedRows
+      .filter((r) => normalizeScheduleDate(r.schedule_date) > prefer)
+      .sort((a, b) =>
+        normalizeScheduleDate(a.schedule_date).localeCompare(
+          normalizeScheduleDate(b.schedule_date)
+        )
+      );
+    ordered = [...anchor, ...before, ...after];
+  } else {
+    ordered = [...selectedRows].sort((a, b) =>
+      normalizeScheduleDate(a.schedule_date).localeCompare(
+        normalizeScheduleDate(b.schedule_date)
+      )
+    );
+  }
+
+  let remainingCash = amount;
+  for (const row of ordered) {
+    if (remainingCash <= 0.001) break;
+    const date = normalizeScheduleDate(row.schedule_date);
+    const pending = result[date].pending;
+    if (pending <= 0.009) continue;
+    const applied = Math.min(remainingCash, pending);
+    const left = Math.max(pending - applied, 0);
+    result[date] = {
+      date,
+      pending,
+      applied,
+      remaining: left,
+      status: left <= 0.009 ? "covered" : applied > 0.009 ? "partial" : "none",
+    };
+    remainingCash -= applied;
+  }
+
+  return result;
+}

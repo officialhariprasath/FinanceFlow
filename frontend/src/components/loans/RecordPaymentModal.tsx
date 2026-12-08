@@ -7,6 +7,7 @@ import type { UnpaidSchedule } from "../../types/loan";
 import { fmt } from "../../utils/fmt";
 import { useToast } from "../../context/ToastContext";
 import {
+  allocateAmountToDates,
   normalizeScheduleDate,
   pickDatesForAmount,
   rowDueOutstanding,
@@ -14,6 +15,7 @@ import {
   rowPenaltyOutstanding,
   shouldAutoCoverAmount,
   sumPending,
+  type DayApplication,
 } from "../../utils/paymentSelection";
 
 const PAYMENT_MODES = ["Cash", "UPI", "Bank Transfer", "Cheque"];
@@ -82,39 +84,60 @@ function ScheduleRowContent({
   row,
   selected,
   mode,
+  application,
 }: {
   row: UnpaidSchedule;
   selected: boolean;
   mode: AllocationMode;
+  application?: DayApplication | null;
 }) {
   const due = rowDueOutstanding(row);
   const penalty = rowPenaltyOutstanding(row);
   const payable = Number(row.total_payable ?? row.pending_amount);
+  const hasSplit = Boolean(selected && application && application.applied > 0.009);
 
-  // Color rules when selected:
-  // BOTH → due + penalty both green
-  // DUE_ONLY → due green, penalty orange
-  // PENALTY_ONLY → penalty green, due orange (still pending)
-  // Unselected → muted
+  // Mode colors when selected but cash not yet split onto this day.
+  // When cash is applied: green = covered portion, amber = still pending.
   const dueClass = !selected
     ? "text-slate-700 dark:text-slate-200"
-    : mode === "PENALTY_ONLY"
-      ? "text-amber-700 dark:text-amber-300"
-      : "text-green-700 dark:text-green-300";
+    : hasSplit
+      ? "text-slate-600 dark:text-slate-300"
+      : mode === "PENALTY_ONLY"
+        ? "text-amber-700 dark:text-amber-300"
+        : "text-green-700 dark:text-green-300";
 
   const penaltyClass = !selected
     ? "text-slate-700 dark:text-slate-200"
-    : mode === "DUE_ONLY"
-      ? "text-amber-700 dark:text-amber-300"
-      : "text-green-700 dark:text-green-300";
+    : hasSplit
+      ? "text-slate-600 dark:text-slate-300"
+      : mode === "DUE_ONLY"
+        ? "text-amber-700 dark:text-amber-300"
+        : "text-green-700 dark:text-green-300";
 
   return (
     <span className="min-w-0 flex-1">
-      <span className="block font-medium text-slate-800 dark:text-slate-100">
-        {formatWeekdayDate(row.schedule_date)}
-        <span className="ml-1 text-xs font-normal text-slate-500">
-          · {statusTag(row)}
+      <span className="flex flex-wrap items-center gap-1.5">
+        <span className="font-medium text-slate-800 dark:text-slate-100">
+          {formatWeekdayDate(row.schedule_date)}
+          <span className="ml-1 text-xs font-normal text-slate-500">
+            · {statusTag(row)}
+          </span>
         </span>
+        {hasSplit && application?.status === "covered" && (
+          <span className="inline-flex shrink-0 whitespace-nowrap rounded bg-emerald-100 px-1.5 py-0.5 text-[11px] font-semibold text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-200">
+            Covered {fmt(application.applied)}
+          </span>
+        )}
+        {hasSplit && application?.status === "partial" && (
+          <span className="inline-flex max-w-full flex-wrap gap-1">
+            <span className="inline-flex shrink-0 whitespace-nowrap rounded bg-emerald-100 px-1.5 py-0.5 text-[11px] font-semibold text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-200">
+              Applied {fmt(application.applied)}
+            </span>
+            <span className="inline-flex shrink-0 whitespace-nowrap rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-semibold text-amber-900 dark:bg-amber-900/40 dark:text-amber-200">
+              Left {fmt(application.remaining)}
+            </span>
+          </span>
+        )}
       </span>
       <p className="mt-0.5 text-xs">
         <span className={dueClass}>Due {fmt(due)}</span>
@@ -125,10 +148,21 @@ function ScheduleRowContent({
           = {fmt(payable)} payable
         </span>
       </p>
-      {mode === "DUE_ONLY" && due <= 0.009 && penalty > 0.009 && (
+      {hasSplit && application?.status === "partial" && (
+        <p className="mt-0.5 text-[11px] text-amber-800 dark:text-amber-200">
+          Partial on this day — {fmt(application.applied)} of {fmt(application.pending)}{" "}
+          from this payment
+        </p>
+      )}
+      {hasSplit && application?.status === "covered" && (
+        <p className="mt-0.5 text-[11px] text-emerald-800 dark:text-emerald-200">
+          This day is fully covered by the amount entered
+        </p>
+      )}
+      {!hasSplit && mode === "DUE_ONLY" && due <= 0.009 && penalty > 0.009 && (
         <p className="mt-0.5 text-[11px] text-amber-700">Due cleared — only penalty left</p>
       )}
-      {mode === "PENALTY_ONLY" && penalty <= 0.009 && due > 0.009 && (
+      {!hasSplit && mode === "PENALTY_ONLY" && penalty <= 0.009 && due > 0.009 && (
         <p className="mt-0.5 text-[11px] text-amber-700">No penalty — only due left</p>
       )}
     </span>
@@ -181,6 +215,25 @@ export default function RecordPaymentModal({
   );
 
   const amountNum = Number(form.amount_paid) || 0;
+
+  const preferForAllocation = useMemo(() => {
+    if (anchorDate.current && selectedDates.includes(anchorDate.current)) {
+      return anchorDate.current;
+    }
+    return selectedDates[0] || form.payment_date || null;
+  }, [selectedDates, form.payment_date, amountNum, selectedTotal]);
+
+  const dayApplications = useMemo(
+    () =>
+      allocateAmountToDates(
+        unpaidSchedules,
+        selectedDates,
+        amountNum,
+        allocationMode,
+        preferForAllocation
+      ),
+    [unpaidSchedules, selectedDates, amountNum, allocationMode, preferForAllocation]
+  );
   const isPartial =
     isInstallment &&
     selectedDates.length > 0 &&
@@ -624,18 +677,24 @@ export default function RecordPaymentModal({
               ) : (
                 <div className="max-h-56 space-y-1 overflow-y-auto rounded-lg border p-2">
                   {unpaidSchedules.map((row) => {
-                    const selected = selectedDates.includes(
-                      normalizeScheduleDate(row.schedule_date)
-                    );
+                    const day = normalizeScheduleDate(row.schedule_date);
+                    const selected = selectedDates.includes(day);
                     const modeAmt = rowModeAmount(row, allocationMode);
+                    const application = selected ? dayApplications[day] : null;
+                    const rowTone =
+                      selected && application?.status === "covered"
+                        ? "bg-emerald-50 ring-1 ring-emerald-200 dark:bg-emerald-950/30 dark:ring-emerald-800"
+                        : selected && application?.status === "partial"
+                          ? "bg-amber-50 ring-1 ring-amber-200 dark:bg-amber-950/25 dark:ring-amber-800"
+                          : selected
+                            ? "bg-blue-50 dark:bg-blue-950/30"
+                            : "hover:bg-slate-50 dark:hover:bg-slate-700/50";
                     return (
                       <label
                         key={row.schedule_date}
-                        className={`flex cursor-pointer items-start gap-2 rounded px-2 py-1.5 text-sm ${
-                          selected
-                            ? "bg-blue-50 dark:bg-blue-950/30"
-                            : "hover:bg-slate-50 dark:hover:bg-slate-700/50"
-                        } ${modeAmt <= 0.009 ? "opacity-70" : ""}`}
+                        className={`flex cursor-pointer items-start gap-2 rounded px-2 py-1.5 text-sm transition-colors duration-150 ${rowTone} ${
+                          modeAmt <= 0.009 ? "opacity-70" : ""
+                        }`}
                       >
                         <input
                           type="checkbox"
@@ -647,11 +706,29 @@ export default function RecordPaymentModal({
                           row={row}
                           selected={selected}
                           mode={allocationMode}
+                          application={application}
                         />
                       </label>
                     );
                   })}
                 </div>
+              )}
+
+              {isInstallment && selectedDates.length > 0 && amountNum > 0 && (
+                <p
+                  className="mt-1.5 text-[11px] text-slate-500"
+                  role="status"
+                  aria-atomic="true"
+                >
+                  <span className="font-medium text-emerald-700 dark:text-emerald-300">
+                    Green = covered
+                  </span>
+                  {" · "}
+                  <span className="font-medium text-amber-800 dark:text-amber-200">
+                    Amber = partial left
+                  </span>
+                  {" — clicked day first, then earlier dues."}
+                </p>
               )}
 
               {hasFutureSelected && (
