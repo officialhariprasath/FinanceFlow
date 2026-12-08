@@ -1,7 +1,7 @@
 {
-  "versionCode": 21,
-  "versionName": "1.2.18",
-  "apkUrl": "https://github.com/officialhariprasath/FinanceFlow/releases/download/v1.2.18/FinanceFlow-v1.2.18.apk",
-  "notes": "Borrower form: agents respect Settings required flags; guarantor/reference step always shown when Collect is enabled; Continue no longer skips step 3 on mobile.",
+  "versionCode": 22,
+  "versionName": "1.2.19",
+  "apkUrl": "https://github.com/officialhariprasath/FinanceFlow/releases/download/v1.2.19/FinanceFlow-v1.2.19.apk",
+  "notes": "Record Payment: clicked day first, then backfill from oldest dues; multi-select keeps chosen days; green/amber covered vs partial feedback.",
   "force": false
 }
