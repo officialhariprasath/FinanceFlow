@@ -33,18 +33,42 @@ function sumPending(rows, dates, mode) {
     .reduce((sum, r) => sum + rowModeAmount(r, mode), 0);
 }
 
-function pickDatesForAmount(rows, target, mode) {
+function pickDatesForAmount(rows, target, mode, preferDate) {
   if (!(target > 0)) return [];
+
+  const eligible = rows.filter((r) => rowModeAmount(r, mode) > 0.009);
+  if (eligible.length === 0) return [];
+
+  const prefer = preferDate ? normalizeScheduleDate(preferDate) : "";
+  const hasPrefer = Boolean(
+    prefer &&
+      eligible.some((r) => normalizeScheduleDate(r.schedule_date) === prefer)
+  );
+
+  let ordered;
+  if (hasPrefer) {
+    const before = eligible.filter(
+      (r) => normalizeScheduleDate(r.schedule_date) < prefer
+    );
+    const anchor = eligible.filter(
+      (r) => normalizeScheduleDate(r.schedule_date) === prefer
+    );
+    const after = eligible.filter(
+      (r) => normalizeScheduleDate(r.schedule_date) > prefer
+    );
+    ordered = [...anchor, ...before, ...after];
+  } else {
+    ordered = eligible;
+  }
+
   let running = 0;
   const picked = [];
-  for (const row of rows) {
-    const pending = rowModeAmount(row, mode);
-    if (pending <= 0.009) continue;
+  for (const row of ordered) {
     picked.push(normalizeScheduleDate(row.schedule_date));
-    running += pending;
+    running += rowModeAmount(row, mode);
     if (running >= target - 0.001) break;
   }
-  return picked;
+  return picked.sort();
 }
 
 function shouldAutoCoverAmount({ amountFollowsSelection, amountNum, selectedTotal }) {
@@ -144,6 +168,66 @@ assert(
     selectedTotal: sumPending(rows, selected, "BOTH"),
   }) === false,
   "Clear must not be undone by auto-cover"
+);
+
+// Click day 3 (Sep 3) and type 160 → keep day 3, surplus to earliest (Sep 1)
+const dues = [
+  {
+    schedule_date: "2025-09-03",
+    total_payable: "120",
+    pending_amount: "120",
+    installment_outstanding: "120",
+    penalty_outstanding: "0",
+  },
+  {
+    schedule_date: "2025-09-04",
+    total_payable: "120",
+    pending_amount: "120",
+    installment_outstanding: "120",
+    penalty_outstanding: "0",
+  },
+  {
+    schedule_date: "2025-09-05",
+    total_payable: "120",
+    pending_amount: "120",
+    installment_outstanding: "120",
+    penalty_outstanding: "0",
+  },
+  {
+    schedule_date: "2025-09-06",
+    total_payable: "120",
+    pending_amount: "120",
+    installment_outstanding: "120",
+    penalty_outstanding: "0",
+  },
+];
+
+const fifo200 = pickDatesForAmount(dues, 200, "BOTH");
+assert(
+  fifo200.join(",") === "2025-09-03,2025-09-04",
+  `FIFO without prefer should be 3+4, got ${fifo200.join(",")}`
+);
+
+const prefer5 = pickDatesForAmount(dues, 200, "BOTH", "2025-09-05");
+assert(
+  prefer5.join(",") === "2025-09-03,2025-09-05",
+  `prefer day 5 + ₹200 should select 3+5, got ${prefer5.join(",")}`
+);
+assert(
+  !prefer5.includes("2025-09-04"),
+  "prefer day 5 must NOT auto-select day 4 for ₹200"
+);
+
+const prefer5exact = pickDatesForAmount(dues, 120, "BOTH", "2025-09-05");
+assert(
+  prefer5exact.join(",") === "2025-09-05",
+  `prefer day 5 + ₹120 should be day 5 only, got ${prefer5exact.join(",")}`
+);
+
+const prefer5big = pickDatesForAmount(dues, 360, "BOTH", "2025-09-05");
+assert(
+  prefer5big.join(",") === "2025-09-03,2025-09-04,2025-09-05",
+  `prefer day 5 + ₹360 should be 3+4+5, got ${prefer5big.join(",")}`
 );
 
 console.log("payment_selection_tests_ok");

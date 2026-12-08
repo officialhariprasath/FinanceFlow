@@ -36,23 +36,54 @@ export function sumPending(
     .reduce((sum, r) => sum + rowModeAmount(r, mode), 0);
 }
 
-/** Earliest unpaid days whose mode totals cover `target`. */
+/**
+ * Pick unpaid days whose mode totals cover `target`.
+ *
+ * Without `preferDate`: earliest unpaid first (classic FIFO).
+ * With `preferDate`: that day first, then earlier arrears (asc), then later days.
+ * Returned dates are sorted ascending for stable checkbox UI.
+ */
 export function pickDatesForAmount(
   rows: UnpaidSchedule[],
   target: number,
-  mode: AllocationMode
+  mode: AllocationMode,
+  preferDate?: string | null
 ): string[] {
   if (!(target > 0)) return [];
+
+  const eligible = rows.filter((r) => rowModeAmount(r, mode) > 0.009);
+  if (eligible.length === 0) return [];
+
+  const prefer = preferDate ? normalizeScheduleDate(preferDate) : "";
+  const hasPrefer = Boolean(
+    prefer &&
+      eligible.some((r) => normalizeScheduleDate(r.schedule_date) === prefer)
+  );
+
+  let ordered: UnpaidSchedule[];
+  if (hasPrefer) {
+    const before = eligible.filter(
+      (r) => normalizeScheduleDate(r.schedule_date) < prefer
+    );
+    const anchor = eligible.filter(
+      (r) => normalizeScheduleDate(r.schedule_date) === prefer
+    );
+    const after = eligible.filter(
+      (r) => normalizeScheduleDate(r.schedule_date) > prefer
+    );
+    ordered = [...anchor, ...before, ...after];
+  } else {
+    ordered = eligible;
+  }
+
   let running = 0;
   const picked: string[] = [];
-  for (const row of rows) {
-    const pending = rowModeAmount(row, mode);
-    if (pending <= 0.009) continue;
+  for (const row of ordered) {
     picked.push(normalizeScheduleDate(row.schedule_date));
-    running += pending;
+    running += rowModeAmount(row, mode);
     if (running >= target - 0.001) break;
   }
-  return picked;
+  return picked.sort();
 }
 
 /**

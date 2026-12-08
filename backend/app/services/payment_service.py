@@ -171,6 +171,26 @@ def _resolve_installment_schedules(
     return schedules
 
 
+def _order_schedules_for_allocation(
+    schedules: list[LoanSchedule],
+    prefer_date: date | None,
+) -> list[LoanSchedule]:
+    """
+    Apply cash to the preferred (clicked / collection) day first, then the
+    remaining selected days in date order (arrears before later days).
+    """
+    if not schedules:
+        return schedules
+    chronological = sorted(schedules, key=lambda s: s.schedule_date)
+    if prefer_date is None:
+        return chronological
+    prefer = [s for s in chronological if s.schedule_date == prefer_date]
+    if not prefer:
+        return chronological
+    others = [s for s in chronological if s.schedule_date != prefer_date]
+    return prefer + others
+
+
 def _expand_schedules_for_amount(
     db: Session,
     loan: Loan,
@@ -181,8 +201,8 @@ def _expand_schedules_for_amount(
     settings=None,
 ) -> list[LoanSchedule]:
     """
-    When the customer pays more than the selected days owe, include the next
-    unpaid installments in date order (advance / spill-forward).
+    When the customer pays more than the selected days owe, first include
+    earlier unpaid installments (arrears), then later days (advance).
     """
     if not schedules:
         return schedules
@@ -195,9 +215,26 @@ def _expand_schedules_for_amount(
     ).quantize(TWOPLACES)
 
     while amount > pending_total + Decimal("0.001"):
+        first_date = min(s.schedule_date for s in expanded)
         last_date = max(s.schedule_date for s in expanded)
-        candidates = get_open_schedules_for_loan(db, loan.id, after_date=last_date)
-        nxt = next((s for s in candidates if s.id not in known_ids), None)
+        open_rows = get_open_schedules_for_loan(db, loan.id)
+        nxt = next(
+            (
+                s
+                for s in open_rows
+                if s.id not in known_ids and s.schedule_date < first_date
+            ),
+            None,
+        )
+        if nxt is None:
+            nxt = next(
+                (
+                    s
+                    for s in open_rows
+                    if s.id not in known_ids and s.schedule_date > last_date
+                ),
+                None,
+            )
         if nxt is None:
             break
         expanded.append(nxt)
@@ -274,8 +311,9 @@ def _payment_coverage_note(
     if not breakdown:
         return None
 
-    first_date = breakdown[0][0].schedule_date
-    last_date = breakdown[-1][0].schedule_date
+    applied_dates = [row[0].schedule_date for row in breakdown]
+    first_date = min(applied_dates)
+    last_date = max(applied_dates)
     pending_before_by_id = pending_before_by_id or {}
 
     if len(breakdown) > 1:
@@ -354,7 +392,8 @@ def _allocate_across_schedules(
     list[tuple[LoanSchedule, Decimal, Decimal, Decimal, Decimal]],
 ]:
     """
-    Apply payment amount across schedules in date order.
+    Apply payment amount across schedules in the order provided
+    (caller should prefer the clicked / payment_date day first).
 
     Returns total principal, total profit, total penalty, and per-schedule
     breakdown tuples: (schedule, principal, profit, penalty, paid_total).
@@ -460,6 +499,7 @@ def _create_daily_collection_payment(
         as_of=as_of,
         settings=settings,
     )
+    schedules = _order_schedules_for_allocation(schedules, payment.payment_date)
     payables = compute_loan_payables_for_loan(
         loan, all_schedules, as_of=as_of, settings=settings
     )
@@ -500,8 +540,13 @@ def _create_daily_collection_payment(
             detail="Could not fully apply the payment amount to selected installments.",
         )
 
-    first_date = breakdown[0][0].schedule_date
-    last_date = breakdown[-1][0].schedule_date
+    applied_dates = [row[0].schedule_date for row in breakdown]
+    first_date = (
+        payment.payment_date
+        if payment.payment_date in applied_dates
+        else min(applied_dates)
+    )
+    last_date = max(applied_dates)
 
     coverage_note = _payment_coverage_note(
         breakdown, expected_total, applied, pending_before_by_id
@@ -787,6 +832,7 @@ def get_payment_preview(
         as_of=as_of,
         settings=settings,
     )
+    schedules = _order_schedules_for_allocation(schedules, payment_date)
     payables = compute_loan_payables_for_loan(
         loan, all_schedules, as_of=as_of, settings=settings
     )

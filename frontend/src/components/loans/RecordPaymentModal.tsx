@@ -155,6 +155,10 @@ export default function RecordPaymentModal({
   const [allocationMode, setAllocationMode] = useState<AllocationMode>("BOTH");
   /** When true, amount follows selection/mode totals. Manual amount edits turn this off. */
   const amountFollowsSelection = useRef(true);
+  /** Clicked / collection day — paid first; surplus goes to earlier dues. */
+  const anchorDate = useRef(
+    defaultScheduleDate ? normalizeScheduleDate(defaultScheduleDate) : ""
+  );
 
   const [form, setForm] = useState<PaymentCreate>({
     loan_id: loanId,
@@ -209,16 +213,15 @@ export default function RecordPaymentModal({
         const defaultDay = defaultScheduleDate
           ? normalizeScheduleDate(defaultScheduleDate)
           : "";
+        anchorDate.current = defaultDay;
         let initial: string[];
         if (targetAmount > 0) {
-          initial = pickDatesForAmount(normalizedRows, targetAmount, "BOTH");
-          if (
-            defaultDay &&
-            normalizedRows.some((r) => r.schedule_date === defaultDay) &&
-            !initial.includes(defaultDay)
-          ) {
-            initial = Array.from(new Set([defaultDay, ...initial])).sort();
-          }
+          initial = pickDatesForAmount(
+            normalizedRows,
+            targetAmount,
+            "BOTH",
+            defaultDay || null
+          );
           if (initial.length === 0) {
             initial = defaultDay
               ? [defaultDay]
@@ -243,9 +246,12 @@ export default function RecordPaymentModal({
 
         setSelectedDates(initial);
         const total = sumPending(normalizedRows, initial, "BOTH");
+        const payDate =
+          (defaultDay && initial.includes(defaultDay) && defaultDay) ||
+          initial[0];
         setForm((prev) => ({
           ...prev,
-          payment_date: initial[0],
+          payment_date: payDate,
           amount_paid:
             targetAmount > 0
               ? Number(defaultAmount).toFixed(2)
@@ -262,9 +268,13 @@ export default function RecordPaymentModal({
   // Keep amount in sync with selection when user hasn't manually overridden it.
   useEffect(() => {
     if (!isInstallment) return;
+    const prefer =
+      (anchorDate.current && selectedDates.includes(anchorDate.current)
+        ? anchorDate.current
+        : selectedDates[0]) || "";
     setForm((prev) => ({
       ...prev,
-      payment_date: selectedDates[0] || prev.payment_date,
+      payment_date: prefer || prev.payment_date,
       schedule_dates: selectedDates,
       allocation_mode: allocationMode,
       amount_paid: amountFollowsSelection.current
@@ -288,7 +298,18 @@ export default function RecordPaymentModal({
     ) {
       return;
     }
-    const picked = pickDatesForAmount(unpaidSchedules, amountNum, allocationMode);
+    const prefer =
+      (anchorDate.current && selectedDates.includes(anchorDate.current)
+        ? anchorDate.current
+        : selectedDates[0]) ||
+      anchorDate.current ||
+      null;
+    const picked = pickDatesForAmount(
+      unpaidSchedules,
+      amountNum,
+      allocationMode,
+      prefer
+    );
     if (picked.length === 0) return;
     const same =
       picked.length === selectedDates.length &&
@@ -315,9 +336,13 @@ export default function RecordPaymentModal({
       return;
     }
     let cancelled = false;
+    const prefer =
+      (anchorDate.current && selectedDates.includes(anchorDate.current)
+        ? anchorDate.current
+        : selectedDates[0]) || selectedDates[0];
     previewPayment(
       loanId,
-      selectedDates[0],
+      prefer,
       form.amount_paid,
       selectedDates,
       allocationMode
@@ -334,12 +359,19 @@ export default function RecordPaymentModal({
   }, [form.amount_paid, selectedDates, loanId, isInstallment, allocationMode]);
 
   function toggleDate(scheduleDate: string) {
+    const day = normalizeScheduleDate(scheduleDate);
     amountFollowsSelection.current = true;
-    setSelectedDates((prev) =>
-      prev.includes(scheduleDate)
-        ? prev.filter((d) => d !== scheduleDate)
-        : [...prev, scheduleDate].sort()
-    );
+    setSelectedDates((prev) => {
+      if (prev.includes(day)) {
+        const next = prev.filter((d) => d !== day);
+        if (anchorDate.current === day) {
+          anchorDate.current = next[0] || "";
+        }
+        return next;
+      }
+      anchorDate.current = day;
+      return [...prev, day].sort();
+    });
   }
 
   function changeAllocationMode(mode: AllocationMode) {
@@ -354,13 +386,25 @@ export default function RecordPaymentModal({
 
   function clearSelection() {
     amountFollowsSelection.current = true;
+    anchorDate.current = "";
     setSelectedDates([]);
   }
 
   function selectFromAmount() {
     const target = Number(form.amount_paid);
     if (!target || target <= 0) return;
-    const picked = pickDatesForAmount(unpaidSchedules, target, allocationMode);
+    const prefer =
+      (anchorDate.current && selectedDates.includes(anchorDate.current)
+        ? anchorDate.current
+        : selectedDates[0]) ||
+      anchorDate.current ||
+      null;
+    const picked = pickDatesForAmount(
+      unpaidSchedules,
+      target,
+      allocationMode,
+      prefer
+    );
     if (picked.length > 0) {
       amountFollowsSelection.current = false; // keep typed amount
       setSelectedDates(picked);
@@ -405,6 +449,10 @@ export default function RecordPaymentModal({
     try {
       setSaving(true);
       setApiError("");
+      const prefer =
+        (anchorDate.current && selectedDates.includes(anchorDate.current)
+          ? anchorDate.current
+          : selectedDates[0]) || form.payment_date;
       const payload: PaymentCreate = {
         ...form,
         payment_reference: form.payment_reference?.trim() || undefined,
@@ -413,7 +461,7 @@ export default function RecordPaymentModal({
           ? {
               allocation_mode: allocationMode,
               ...(selectedDates.length > 0
-                ? { schedule_dates: selectedDates, payment_date: selectedDates[0] }
+                ? { schedule_dates: selectedDates, payment_date: prefer }
                 : {}),
             }
           : { allocation_mode: undefined }),
