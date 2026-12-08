@@ -36,66 +36,77 @@ export function sumPending(
     .reduce((sum, r) => sum + rowModeAmount(r, mode), 0);
 }
 
-function sortByDate(
-  rows: UnpaidSchedule[],
-  descending = false
-): UnpaidSchedule[] {
-  return [...rows].sort((a, b) => {
-    const cmp = normalizeScheduleDate(a.schedule_date).localeCompare(
+function sortByDate(rows: UnpaidSchedule[]): UnpaidSchedule[] {
+  return [...rows].sort((a, b) =>
+    normalizeScheduleDate(a.schedule_date).localeCompare(
       normalizeScheduleDate(b.schedule_date)
-    );
-    return descending ? -cmp : cmp;
-  });
+    )
+  );
 }
 
-/** Discover which days to select: clicked day, then previous days, then later. */
+/**
+ * Cash / selection order:
+ * 1) clicked / prefer day
+ * 2) other user-priority days (ASC)
+ * 3) remaining days oldest-first (backfill from first due)
+ */
+export function orderDatesForBackfill(
+  dates: string[],
+  preferDate?: string | null,
+  priorityDates?: string[] | null
+): string[] {
+  const all = [
+    ...new Set(dates.map(normalizeScheduleDate).filter(Boolean)),
+  ].sort();
+  if (all.length === 0) return [];
+
+  const prefer = preferDate ? normalizeScheduleDate(preferDate) : "";
+  const priority = new Set(
+    (priorityDates ?? [])
+      .map(normalizeScheduleDate)
+      .filter((d) => all.includes(d))
+  );
+
+  const ordered: string[] = [];
+  if (prefer && all.includes(prefer)) {
+    ordered.push(prefer);
+  }
+
+  for (const d of all) {
+    if (d === prefer) continue;
+    if (priority.has(d)) ordered.push(d);
+  }
+
+  for (const d of all) {
+    if (!ordered.includes(d)) ordered.push(d);
+  }
+
+  return ordered;
+}
+
+/** Discover days for a prefer click: prefer, then oldest unpaid, then later. */
 function orderRowsForPicking(
   rows: UnpaidSchedule[],
   prefer: string
 ): UnpaidSchedule[] {
-  const anchor = rows.filter(
-    (r) => normalizeScheduleDate(r.schedule_date) === prefer
+  const byDate = new Map(
+    rows.map((r) => [normalizeScheduleDate(r.schedule_date), r])
   );
-  // Walk backward from the clicked day (6 before 5 before 1), never oldest-first.
-  const earlier = sortByDate(
-    rows.filter((r) => normalizeScheduleDate(r.schedule_date) < prefer),
-    true
+  const orderedDates = orderDatesForBackfill(
+    [...byDate.keys()],
+    prefer,
+    [prefer]
   );
-  const later = sortByDate(
-    rows.filter((r) => normalizeScheduleDate(r.schedule_date) > prefer)
-  );
-  return [...anchor, ...earlier, ...later];
-}
-
-/**
- * Apply cash on an already-chosen set: clicked day, then later chosen days,
- * then earlier days newest-first so multi-select stays covered before arrears.
- */
-function orderRowsForAllocating(
-  rows: UnpaidSchedule[],
-  prefer: string
-): UnpaidSchedule[] {
-  const anchor = rows.filter(
-    (r) => normalizeScheduleDate(r.schedule_date) === prefer
-  );
-  const later = sortByDate(
-    rows.filter((r) => normalizeScheduleDate(r.schedule_date) > prefer)
-  );
-  const earlier = sortByDate(
-    rows.filter((r) => normalizeScheduleDate(r.schedule_date) < prefer),
-    true
-  );
-  return [...anchor, ...later, ...earlier];
+  return orderedDates
+    .map((d) => byDate.get(d))
+    .filter((r): r is UnpaidSchedule => Boolean(r));
 }
 
 /**
  * Pick unpaid days whose mode totals cover `target`.
  *
- * Without `preferDate`: earliest unpaid first (classic FIFO).
- * With `preferDate`: that day first, then previous unpaid days, then later.
- * With `seedDates`: never drop the user's multi-selection — only add days
- * until the amount is covered (previous day before the selection first).
- * Returned dates are sorted ascending for stable checkbox UI.
+ * Backfill rule: cover prefer/seed days first, then add from the earliest
+ * unpaid due forward until the amount is covered.
  */
 export function pickDatesForAmount(
   rows: UnpaidSchedule[],
@@ -122,24 +133,12 @@ export function pickDatesForAmount(
       return [...picked].sort();
     }
 
-    const sortedSeeds = [...picked].sort();
-    const seedMin = sortedSeeds[0];
-    const seedMax = sortedSeeds[sortedSeeds.length - 1];
     const extras = eligible
       .map((r) => normalizeScheduleDate(r.schedule_date))
-      .filter((d) => !picked.has(d));
+      .filter((d) => !picked.has(d))
+      .sort(); // oldest unpaid first for backfill
 
-    // Surplus walks backward from the selection (day before first), fills gaps,
-    // then later days — never jumps to the oldest unpaid while skipping neighbors.
-    const earlier = extras
-      .filter((d) => d < seedMin)
-      .sort()
-      .reverse();
-    const between = extras.filter((d) => d > seedMin && d < seedMax).sort();
-    const later = extras.filter((d) => d > seedMax).sort();
-    const expandOrder = [...earlier, ...between, ...later];
-
-    for (const d of expandOrder) {
+    for (const d of extras) {
       if (running + 0.001 >= target) break;
       picked.add(d);
       running += sumPending(rows, [d], mode);
@@ -155,7 +154,7 @@ export function pickDatesForAmount(
 
   const ordered = hasPrefer
     ? orderRowsForPicking(eligible, prefer)
-    : eligible;
+    : sortByDate(eligible);
 
   let running = 0;
   const picked: string[] = [];
@@ -192,15 +191,16 @@ export type DayApplication = {
 };
 
 /**
- * Spread `amount` across selected days in prefer-date order
- * (anchor → earlier arrears → later), matching backend allocation.
+ * Spread `amount` across selected days:
+ * clicked/prefer → other priority days → oldest unpaid backfill.
  */
 export function allocateAmountToDates(
   rows: UnpaidSchedule[],
   selectedDates: string[],
   amount: number,
   mode: AllocationMode,
-  preferDate?: string | null
+  preferDate?: string | null,
+  priorityDates?: string[] | null
 ): Record<string, DayApplication> {
   const wanted = new Set(selectedDates.map(normalizeScheduleDate));
   const selectedRows = rows.filter((r) =>
@@ -222,16 +222,20 @@ export function allocateAmountToDates(
 
   if (!(amount > 0) || selectedRows.length === 0) return result;
 
-  const prefer = preferDate ? normalizeScheduleDate(preferDate) : "";
-  const hasPrefer = Boolean(prefer && result[prefer]);
-  const ordered = hasPrefer
-    ? orderRowsForAllocating(selectedRows, prefer)
-    : sortByDate(selectedRows);
+  const byDate = new Map(
+    selectedRows.map((r) => [normalizeScheduleDate(r.schedule_date), r])
+  );
+  const orderedDates = orderDatesForBackfill(
+    [...byDate.keys()],
+    preferDate,
+    priorityDates ?? (preferDate ? [preferDate] : null)
+  );
 
   let remainingCash = amount;
-  for (const row of ordered) {
+  for (const date of orderedDates) {
     if (remainingCash <= 0.001) break;
-    const date = normalizeScheduleDate(row.schedule_date);
+    const row = byDate.get(date);
+    if (!row) continue;
     const pending = result[date].pending;
     if (pending <= 0.009) continue;
     const applied = Math.min(remainingCash, pending);

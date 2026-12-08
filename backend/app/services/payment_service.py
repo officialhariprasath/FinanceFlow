@@ -176,27 +176,19 @@ def _order_schedules_for_allocation(
     prefer_date: date | None,
 ) -> list[LoanSchedule]:
     """
-    Apply cash to the preferred (clicked / collection) day first, then later
-    selected days, then earlier arrears — so multi-select keeps chosen days
-    covered and only surplus goes back to earlier dues.
+    Apply cash to the preferred (clicked) day first, then keep the remaining
+    schedules in the order provided (client sends: priority days, then
+    oldest-due backfill).
     """
     if not schedules:
         return schedules
-    chronological = sorted(schedules, key=lambda s: s.schedule_date)
     if prefer_date is None:
-        return chronological
-    prefer = [s for s in chronological if s.schedule_date == prefer_date]
+        return list(schedules)
+    prefer = [s for s in schedules if s.schedule_date == prefer_date]
     if not prefer:
-        return chronological
-    later = [s for s in chronological if s.schedule_date > prefer_date]
-    # Newest-first among earlier days so multi-select (e.g. 5+6) stays covered
-    # before surplus lands on the oldest arrears.
-    earlier = sorted(
-        [s for s in chronological if s.schedule_date < prefer_date],
-        key=lambda s: s.schedule_date,
-        reverse=True,
-    )
-    return prefer + later + earlier
+        return list(schedules)
+    others = [s for s in schedules if s.schedule_date != prefer_date]
+    return prefer + others
 
 
 def _expand_schedules_for_amount(
@@ -209,8 +201,8 @@ def _expand_schedules_for_amount(
     settings=None,
 ) -> list[LoanSchedule]:
     """
-    When the customer pays more than the selected days owe, first include
-    earlier unpaid installments (arrears), then later days (advance).
+    When the customer pays more than the selected days owe, include the
+    earliest unpaid installments first (backfill from first due), then later.
     """
     if not schedules:
         return schedules
@@ -226,14 +218,13 @@ def _expand_schedules_for_amount(
         first_date = min(s.schedule_date for s in expanded)
         last_date = max(s.schedule_date for s in expanded)
         open_rows = get_open_schedules_for_loan(db, loan.id)
-        # Walk backward from the current selection (nearest previous day),
-        # not oldest-first — avoids skipping neighbors like day 6 when day 7 is clicked.
+        # Oldest unpaid before the selection first (1 Sept before 2 Sept…).
         earlier = [
             s
             for s in open_rows
             if s.id not in known_ids and s.schedule_date < first_date
         ]
-        nxt = earlier[-1] if earlier else None
+        nxt = earlier[0] if earlier else None
         if nxt is None:
             nxt = next(
                 (

@@ -248,21 +248,27 @@ def get_schedules_for_dates(
     if not schedule_dates:
         return []
 
-    unique_dates = sorted(set(schedule_dates))
+    # Preserve client order (prefer day, priority days, then oldest-due backfill).
+    ordered_unique: list[date] = []
+    seen: set[date] = set()
+    for d in schedule_dates:
+        if d not in seen:
+            seen.add(d)
+            ordered_unique.append(d)
+
     rows = (
         db.query(LoanSchedule)
         .filter(
             LoanSchedule.loan_id == loan_id,
-            LoanSchedule.schedule_date.in_(unique_dates),
+            LoanSchedule.schedule_date.in_(ordered_unique),
         )
-        .order_by(LoanSchedule.schedule_date.asc())
         .all()
     )
     by_date = {row.schedule_date: row for row in rows}
-    missing = [d for d in unique_dates if d not in by_date]
+    missing = [d for d in ordered_unique if d not in by_date]
     if missing:
         raise ValueError(f"No schedule for date(s): {', '.join(str(d) for d in missing)}")
-    return [by_date[d] for d in unique_dates]
+    return [by_date[d] for d in ordered_unique]
 
 
 def schedule_installment_pending(schedule: LoanSchedule) -> Decimal:

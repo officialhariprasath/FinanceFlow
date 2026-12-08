@@ -9,6 +9,7 @@ import { useToast } from "../../context/ToastContext";
 import {
   allocateAmountToDates,
   normalizeScheduleDate,
+  orderDatesForBackfill,
   pickDatesForAmount,
   rowDueOutstanding,
   rowModeAmount,
@@ -189,9 +190,13 @@ export default function RecordPaymentModal({
   const [allocationMode, setAllocationMode] = useState<AllocationMode>("BOTH");
   /** When true, amount follows selection/mode totals. Manual amount edits turn this off. */
   const amountFollowsSelection = useRef(true);
-  /** Clicked / collection day — paid first; surplus goes to earlier dues. */
+  /** Clicked / collection day — paid first; surplus backfills from first due. */
   const anchorDate = useRef(
     defaultScheduleDate ? normalizeScheduleDate(defaultScheduleDate) : ""
+  );
+  /** Days the user explicitly chose (not auto-added backfill days). */
+  const [priorityDates, setPriorityDates] = useState<string[]>(
+    defaultScheduleDate ? [normalizeScheduleDate(defaultScheduleDate)] : []
   );
 
   const [form, setForm] = useState<PaymentCreate>({
@@ -230,9 +235,27 @@ export default function RecordPaymentModal({
         selectedDates,
         amountNum,
         allocationMode,
-        preferForAllocation
+        preferForAllocation,
+        priorityDates
       ),
-    [unpaidSchedules, selectedDates, amountNum, allocationMode, preferForAllocation]
+    [
+      unpaidSchedules,
+      selectedDates,
+      amountNum,
+      allocationMode,
+      preferForAllocation,
+      priorityDates,
+    ]
+  );
+
+  const orderedScheduleDates = useMemo(
+    () =>
+      orderDatesForBackfill(
+        selectedDates,
+        preferForAllocation,
+        priorityDates
+      ),
+    [selectedDates, preferForAllocation, priorityDates]
   );
   const isPartial =
     isInstallment &&
@@ -268,24 +291,28 @@ export default function RecordPaymentModal({
           : "";
         anchorDate.current = defaultDay;
         let initial: string[];
+        let priority: string[] = defaultDay ? [defaultDay] : [];
         if (targetAmount > 0) {
           initial = pickDatesForAmount(
             normalizedRows,
             targetAmount,
             "BOTH",
-            defaultDay || null
+            defaultDay || null,
+            defaultDay ? [defaultDay] : null
           );
           if (initial.length === 0) {
             initial = defaultDay
               ? [defaultDay]
               : [normalizedRows[0].schedule_date];
           }
+          priority = defaultDay ? [defaultDay] : initial.slice(0, 1);
           amountFollowsSelection.current = false;
         } else if (
           defaultDay &&
           normalizedRows.some((r) => r.schedule_date === defaultDay)
         ) {
           initial = [defaultDay];
+          priority = [defaultDay];
           amountFollowsSelection.current = true;
         } else {
           initial = normalizedRows
@@ -294,9 +321,11 @@ export default function RecordPaymentModal({
           if (initial.length === 0) {
             initial = [normalizedRows[0].schedule_date];
           }
+          priority = initial;
           amountFollowsSelection.current = true;
         }
 
+        setPriorityDates(priority);
         setSelectedDates(initial);
         const total = sumPending(normalizedRows, initial, "BOTH");
         const payDate =
@@ -328,7 +357,7 @@ export default function RecordPaymentModal({
     setForm((prev) => ({
       ...prev,
       payment_date: prefer || prev.payment_date,
-      schedule_dates: selectedDates,
+      schedule_dates: orderedScheduleDates,
       allocation_mode: allocationMode,
       amount_paid: amountFollowsSelection.current
         ? selectedTotal > 0
@@ -336,7 +365,13 @@ export default function RecordPaymentModal({
           : ""
         : prev.amount_paid,
     }));
-  }, [selectedDates, selectedTotal, isInstallment, allocationMode]);
+  }, [
+    selectedDates,
+    selectedTotal,
+    isInstallment,
+    allocationMode,
+    orderedScheduleDates,
+  ]);
 
   // Cover a locked (manual) amount only — never fight Clear / All / uncheck,
   // which set amountFollowsSelection=true so cash follows the checkboxes.
@@ -357,13 +392,21 @@ export default function RecordPaymentModal({
         : selectedDates[0]) ||
       anchorDate.current ||
       null;
-    // Keep the user's multi-selection; only add earlier dues for surplus.
+    // Keep user-chosen days as priority; only add oldest dues for surplus.
+    const seeds =
+      priorityDates.length > 0
+        ? priorityDates.filter((d) => selectedDates.includes(d))
+        : selectedDates;
+    const seedForPick = seeds.length > 0 ? seeds : selectedDates;
+    if (seedForPick.length > 0 && priorityDates.length === 0) {
+      setPriorityDates(seedForPick);
+    }
     const picked = pickDatesForAmount(
       unpaidSchedules,
       amountNum,
       allocationMode,
       prefer,
-      selectedDates
+      seedForPick
     );
     if (picked.length === 0) return;
     const same =
@@ -379,6 +422,7 @@ export default function RecordPaymentModal({
     selectedTotal,
     allocationMode,
     selectedDates,
+    priorityDates,
   ]);
 
   useEffect(() => {
@@ -399,7 +443,7 @@ export default function RecordPaymentModal({
       loanId,
       prefer,
       form.amount_paid,
-      selectedDates,
+      orderedScheduleDates,
       allocationMode
     )
       .then((data) => {
@@ -411,21 +455,31 @@ export default function RecordPaymentModal({
     return () => {
       cancelled = true;
     };
-  }, [form.amount_paid, selectedDates, loanId, isInstallment, allocationMode]);
+  }, [
+    form.amount_paid,
+    selectedDates,
+    orderedScheduleDates,
+    loanId,
+    isInstallment,
+    allocationMode,
+  ]);
 
   function toggleDate(scheduleDate: string) {
     const day = normalizeScheduleDate(scheduleDate);
     amountFollowsSelection.current = true;
     setSelectedDates((prev) => {
+      let next: string[];
       if (prev.includes(day)) {
-        const next = prev.filter((d) => d !== day);
+        next = prev.filter((d) => d !== day);
         if (anchorDate.current === day) {
           anchorDate.current = next[0] || "";
         }
-        return next;
+      } else {
+        anchorDate.current = day;
+        next = [...prev, day].sort();
       }
-      anchorDate.current = day;
-      return [...prev, day].sort();
+      setPriorityDates(next);
+      return next;
     });
   }
 
@@ -436,12 +490,15 @@ export default function RecordPaymentModal({
 
   function selectAll() {
     amountFollowsSelection.current = true;
-    setSelectedDates(unpaidSchedules.map((r) => r.schedule_date));
+    const all = unpaidSchedules.map((r) => r.schedule_date);
+    setPriorityDates(all);
+    setSelectedDates(all);
   }
 
   function clearSelection() {
     amountFollowsSelection.current = true;
     anchorDate.current = "";
+    setPriorityDates([]);
     setSelectedDates([]);
   }
 
@@ -454,12 +511,21 @@ export default function RecordPaymentModal({
         : selectedDates[0]) ||
       anchorDate.current ||
       null;
+    const seeds =
+      priorityDates.length > 0
+        ? priorityDates
+        : selectedDates.length > 0
+          ? selectedDates
+          : null;
+    if (seeds && seeds.length > 0) {
+      setPriorityDates(seeds);
+    }
     const picked = pickDatesForAmount(
       unpaidSchedules,
       target,
       allocationMode,
       prefer,
-      selectedDates.length > 0 ? selectedDates : null
+      seeds
     );
     if (picked.length > 0) {
       amountFollowsSelection.current = false; // keep typed amount
@@ -517,7 +583,14 @@ export default function RecordPaymentModal({
           ? {
               allocation_mode: allocationMode,
               ...(selectedDates.length > 0
-                ? { schedule_dates: selectedDates, payment_date: prefer }
+                ? {
+                    schedule_dates: orderDatesForBackfill(
+                      selectedDates,
+                      prefer,
+                      priorityDates
+                    ),
+                    payment_date: prefer,
+                  }
                 : {}),
             }
           : { allocation_mode: undefined }),
@@ -730,7 +803,7 @@ export default function RecordPaymentModal({
                   <span className="font-medium text-amber-800 dark:text-amber-200">
                     Amber = partial left
                   </span>
-                  {" — clicked day first, then previous days."}
+                  {" — clicked day first, then oldest dues."}
                 </p>
               )}
 
